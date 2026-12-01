@@ -115,9 +115,9 @@ pub fn supports_checkin(account: &Value) -> bool {
     if provider == crate::server::core::providers::workbuddy::Region::Intl.provider_id() {
         return true;
     }
-    // Qoder 系（三个站点）由**站点**自己回答「有没有签到链路」：
-    // 中国版 / 国际版都有（国际版是 2026-10 接入的设备风控签到，见
-    // `providers::qoder::checkin` 与 `qoder::risk`），千问办公没有。
+    // Qoder 系（四个站点）由**站点**自己回答「有没有签到链路」：
+    // Qoder 中国版 / 国际版都有（国际版是 2026-10 接入的设备风控签到，见
+    // `providers::qoder::checkin` 与 `qoder::risk`），千问办公两版都没有。
     // 这一段必须写在下面的 `edition` 一刀切之前 —— 千问办公的 `edition` 是
     // `cn`，漏了这里会把它放进签到目标集合，然后拿它的令牌去打 Qoder 的
     // 活动接口、稳定报错（而用户只看到「签到失败」）。

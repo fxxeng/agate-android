@@ -839,9 +839,9 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
                 Err(reason) => Err(AccountStoreError::new(reason, 400)),
             }
         }
-        // Qoder 系（中国版 / 国际版 / 千问办公国内版走同一份实现、按**站点**
+        // Qoder 系（中国版 / 国际版 / 千问办公两版走同一份实现、按**站点**
         // 参数化，与 AutoClaw 同款）：粘贴 PAT / 凭证 → 手动添加。拆家后界面上
-        // 是三张卡片（`qoder` / `qoder-intl` / `qwenwork`），站点由 kind 反查
+        // 是四张卡片（`qoder` / `qoder-intl` / `qwenwork` / `qwenwork-intl`），站点由 kind 反查
         // （provider 身份是权威，payload 里的 `mode` 只是兼容字段）。
         //
         // 千问办公没有 PAT（`Site::supports_pat` 为假），`prepare_account` 会
@@ -849,7 +849,8 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
         Some(
             kind @ (crate::server::core::providers::ProviderKind::Qoder
             | crate::server::core::providers::ProviderKind::QoderIntl
-            | crate::server::core::providers::ProviderKind::Qwenwork),
+            | crate::server::core::providers::ProviderKind::Qwenwork
+            | crate::server::core::providers::ProviderKind::QwenworkIntl),
         ) => {
             let site = crate::server::core::providers::qoder::endpoints::Site::from_kind(kind)
                 .unwrap_or(crate::server::core::providers::qoder::endpoints::Site::QoderCn);
@@ -2031,7 +2032,7 @@ pub async fn refresh_account(state: &ServerState, body: &Bytes) -> Response {
             "自定义提供商账号的凭证由用户直接提供，无需刷新（更换凭证请重新添加或直接编辑）",
         );
     }
-    // Qoder / 千问办公（三个站点各查一次 —— 账号集合按 provider 隔离，同一 id
+    // Qoder / 千问办公（四个站点各查一次 —— 账号集合按 provider 隔离，同一 id
     // 不可能同时属于两家，与 Accio / AutoClaw 同一条遍历）
     for site in crate::server::core::providers::qoder::endpoints::Site::ALL {
         if state.store().qoder_account_record(site, &id).is_some() {

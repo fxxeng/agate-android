@@ -248,8 +248,9 @@ pub enum ProviderKind {
     /// 自己完成，见 `qoder/mod.rs`）；它参与全局队列与模型广告，`supports_chat()`
     /// 为 true。
     ///
-    /// ── 与 [`ProviderKind::QoderIntl`] / [`ProviderKind::Qwenwork`] 是同一套
-    /// 协议栈的三个站点（2026-10 拆家 → 2026-11 扩到千问办公）──
+    /// ── 与 [`ProviderKind::QoderIntl`] / [`ProviderKind::Qwenwork`] /
+    /// [`ProviderKind::QwenworkIntl`] 是同一套协议栈的四个站点
+    /// （2026-10 拆家 → 2026-11 扩到千问办公 → 2026-12 补国际版）──
     /// 与 AutoClaw / Accio / ZCode 同一思路：地区是**provider 身份**而不是账号
     /// 属性。拆家前「地区是账号上的 `mode` 字段」的后果：模型管理里两地区账号
     /// 混在一个「模型来源」下拉里、一次刷新只能刷到队首账号所属地区的目录、
@@ -275,10 +276,14 @@ pub enum ProviderKind {
     ///   - **续期窗口宽一小时**：它的刷新令牌只在访问令牌仍有效时可用，晚一步
     ///     整号作废（见 `qoder::credentials::QWENWORK_REFRESH_MARGIN_MS`）。
     ///
-    /// 上游另有国际版（`qwenwork-intl`），本项目**不接**：授权页只认它自己
-    /// 登记的回调、设备码入口又被上游关掉，加进去只会得到一个永远失败的入口
-    /// （理由与依据见 `qoder::endpoints` 的模块头）。
     Qwenwork,
+    /// 千问办公 **国际版**（`qwenwork-intl`，`gateway.qwenwork.ai`）。
+    ///
+    /// 与 [`ProviderKind::Qwenwork`] 同一套协议栈、同一份适配器，只换三项
+    /// 客户端身份：主机、`client_id`、`redirect_uri`（见 `qoder::endpoints`）。
+    /// 2026-12-01 实测设备授权页 302 进登录页，入口可用；两版都没有 PAT、
+    /// 没有签到，钱包只有国内版有。
+    QwenworkIntl,
     /// Cline **免费额度池**（`cline-free/...`）。官方 `api.cline.bot`。
     ///
     /// ── 为什么两池是两家而不是「一家的一个选项」（本次改动的核心）────
@@ -611,6 +616,10 @@ pub const PROVIDERS: &[ProviderMeta] = &[
         label: "千问办公 国内版",
     },
     ProviderMeta {
+        id: "qwenwork-intl",
+        label: "千问办公 国际版",
+    },
+    ProviderMeta {
         id: "cline-free",
         label: "Cline Free",
     },
@@ -823,6 +832,7 @@ pub fn kind_from_id(id: &str) -> Option<ProviderKind> {
         "qoder" => Some(ProviderKind::Qoder),
         "qoder-intl" => Some(ProviderKind::QoderIntl),
         "qwenwork" => Some(ProviderKind::Qwenwork),
+        "qwenwork-intl" => Some(ProviderKind::QwenworkIntl),
         "cline-free" => Some(ProviderKind::ClineFree),
         "cline-pass" => Some(ProviderKind::ClinePass),
         "accio" => Some(ProviderKind::Accio),
@@ -879,6 +889,7 @@ pub const fn kind_id(kind: ProviderKind) -> &'static str {
         ProviderKind::Qoder => "qoder",
         ProviderKind::QoderIntl => "qoder-intl",
         ProviderKind::Qwenwork => "qwenwork",
+        ProviderKind::QwenworkIntl => "qwenwork-intl",
         ProviderKind::ClineFree => "cline-free",
         ProviderKind::ClinePass => "cline-pass",
         ProviderKind::Accio => "accio",

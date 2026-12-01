@@ -8,21 +8,26 @@
 //! | [`Site::QoderCn`] | `qoder` | Qoder | 中国版 |
 //! | [`Site::QoderIntl`] | `qoder-intl` | Qoder | 国际版 |
 //! | [`Site::QwenworkCn`] | `qwenwork` | 千问办公 | 国内版 |
+//! | [`Site::QwenworkIntl`] | `qwenwork-intl` | 千问办公 | 国际版 |
 //!
 //! 站点 → 身份的互查只在本文件（`kind` / `provider_id` / `from_provider_id`），
 //! **别处不要再写 `"qwenwork"` 这类字面量**。存量身份只增不改：
 //! `qoder`（中国版）当年不带后缀，`qwenwork`（国内版）沿用网关停用清单里的
 //! 那一个 id，存量账号因此原地复活而不是变成另一个家。
 //!
-//! ── 为什么没有 `qwenwork-intl`（国际版）──────────────────────
-//! 上游 3.4.1 的插件里有四个站点，第四个是千问办公国际版
-//! （`gateway.qwenwork.ai`）。它**没有**移植过来，原因不在协议：国际站的
-//! 授权页只接受它自己登记的回调地址，设备码入口又被上游整体关掉，用户点
-//! 「添加账号」会稳定失败。上游因此把它放进了停用名单
-//! （`core/providers/availability.rs::SUSPENDED_IDS`）。我们这里少一个永远
-//! 构造不出来的枚举分支，比留一个「能选但一定失败」的入口诚实。
-//! 上游哪天放开回调白名单，加一个变体 + 一条 `PROVIDERS` 条目即可，
-//! 其余代码不用动（每个 `match self` 都会编译期报错提醒）。
+//! ── 千问办公国际版（`qwenwork-intl`，2026-12-01 接入）────────────
+//! 上游 3.5.0-beta.1 已把它列为第四个站点（`gateway.qwenwork.ai`）。此前
+//! 「不接」的理由是**授权码**只认客户端自己登记的回调、本机回环拿不到码；
+//! 但本项目四站走的都是**设备授权**，根本不经那个回调，所以那条理由不成立。
+//! 2026-12-01 实测 `gateway.qwenwork.ai/device/selectAccounts?…`（标准 UUID
+//! nonce + 三项客户端身份）返回 **302 → `qwenwork.ai/oauth2/auth`**，入口是通的。
+//!
+//! 国际版与国内版**只有三项差异**（其余按「同一产品的另一个部署」沿用国内版）：
+//! 主机 `gateway.qwenwork.ai`、设备 `client_id=cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a`、
+//! `redirect_uri=qwenwork://`。这三项来自上游 3.5 的 `endpoints.rs`（它引 EchoBird
+//! 的两个 `Edition::QwenWork` 常量），**沿用项属推断而非实测** —— 若国际版对话
+//! 失败，先怀疑客户端身份常量，再按上面三份参考重新取证。
+//! 唯一例外是钱包：上游明确只有国内版有，国际版 `wallets_path()` 为 `None`。
 //!
 //! ── 千问办公和 Qoder 是什么关系（为什么共用一个模块）────────────────
 //! **同一套协议栈**：同一个聊天路径
@@ -45,8 +50,11 @@
 //!      `modelScene=listAllModels`；
 //!   3. 上游归档的 Bun 参考（`runtime/vendor/qoder/qwenwork-*.mjs`）——
 //!      同一份协议的本项目实现，逐字段与上面两份互相印证。
+//! 国际版的三项差异另有来源：EchoBird 的 `qwenwork_accounts` 两个 edition
+//! 常量（`gateway.qwenwork.ai` / `cc65e5fc-…` / `qwenwork://`），由上游 3.5
+//! 的站点表逐字转写，并经上文的 302 实测确认入口可用。
 //!
-//! ── 2026-11-03 复核：三个站点都走设备授权（务必读完再改）──────────
+//! ── 2026-11-03 复核：四个站点都走设备授权（务必读完再改）──────────
 //! 上面三份参考用的都是**设备授权**：浏览器打开
 //! `gateway.qwenwork.cn/device/selectAccounts`，授权后自己轮询
 //! `/api/v1/deviceToken/poll`。
@@ -54,7 +62,7 @@
 //! 曾经有一版把它判成「入口已停用」并改走授权码 + 本机回调 —— 那个结论是错的：
 //! 当时本模块把 `nonce` 的 UUID 横线去掉了，上游按 UUID 解析它，于是整条 query
 //! 被判成非法（`400 INVALID_DEVICE_FLOW`、`details.field=query`、
-//! `reason=not_allowed`）。补回横线之后站点的入口全部正常（302 进登录页），
+//! `reason=not_allowed`）。补回横线之后四个站点的入口都正常（302 进登录页），
 //! 轮询对未完成的流程回 404（= 等待中）。
 //!
 //! 授权码那条路对本项目不可用：授权页只认客户端自己登记的
@@ -67,7 +75,7 @@ use serde_json::Value;
 use crate::server::core::providers::{kind_id, ProviderKind};
 use crate::server::errors::GatewayError;
 
-/// 本家站点（Qoder 两地 + 千问办公国内版）。
+/// 本家站点（Qoder 两地 + 千问办公两地）。
 ///
 /// `Copy` 且无堆分配：它随凭证快照一起传遍转发链路，调用点全是值传递。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,15 +86,22 @@ pub enum Site {
     QoderIntl,
     /// 千问办公国内版（`qwenwork`，`gateway.qwenwork.cn`）
     QwenworkCn,
+    /// 千问办公国际版（`qwenwork-intl`，`gateway.qwenwork.ai`）
+    QwenworkIntl,
 }
 
 impl Site {
-    /// 三个站点（注册表顺序：中国版 / 国内版在各自成对里靠前 —— 存量账号都归它们）。
-    pub const ALL: [Site; 3] = [Site::QoderCn, Site::QoderIntl, Site::QwenworkCn];
+    /// 四个站点（注册表顺序：中国版 / 国内版在各自成对里靠前 —— 存量账号都归它们）。
+    pub const ALL: [Site; 4] = [
+        Site::QoderCn,
+        Site::QoderIntl,
+        Site::QwenworkCn,
+        Site::QwenworkIntl,
+    ];
 
     /// 本家是不是千问办公（协议同源，但客户端身份常量与账号接口不同）。
     pub fn is_qwenwork(self) -> bool {
-        matches!(self, Site::QwenworkCn)
+        matches!(self, Site::QwenworkCn | Site::QwenworkIntl)
     }
 
     /// 本家是不是 Qoder（决定走 Qoder 的账号接口与活动领取）。
@@ -102,6 +117,7 @@ impl Site {
             Self::QoderCn => ProviderKind::Qoder,
             Self::QoderIntl => ProviderKind::QoderIntl,
             Self::QwenworkCn => ProviderKind::Qwenwork,
+            Self::QwenworkIntl => ProviderKind::QwenworkIntl,
         }
     }
 
@@ -110,7 +126,7 @@ impl Site {
         kind_id(self.kind())
     }
 
-    /// 这个 kind 是不是本模块的站点（三家都算）—— 判据只在这里写一份
+    /// 这个 kind 是不是本模块的站点（四家都算）—— 判据只在这里写一份
     pub fn from_kind(kind: ProviderKind) -> Option<Self> {
         Self::ALL.into_iter().find(|site| site.kind() == kind)
     }
@@ -129,7 +145,7 @@ impl Site {
     pub fn product(self) -> &'static str {
         match self {
             Site::QoderCn | Site::QoderIntl => "Qoder",
-            Site::QwenworkCn => "千问办公",
+            Site::QwenworkCn | Site::QwenworkIntl => "千问办公",
         }
     }
 
@@ -142,6 +158,7 @@ impl Site {
             Site::QoderCn => "中国版",
             Site::QoderIntl => "国际版",
             Site::QwenworkCn => "国内版",
+            Site::QwenworkIntl => "国际版",
         }
     }
 
@@ -157,7 +174,7 @@ impl Site {
     pub fn log_tag(self) -> &'static str {
         match self {
             Site::QoderCn | Site::QoderIntl => "[Qoder]",
-            Site::QwenworkCn => "[千问办公]",
+            Site::QwenworkCn | Site::QwenworkIntl => "[千问办公]",
         }
     }
 
@@ -168,7 +185,7 @@ impl Site {
     pub fn id(self) -> &'static str {
         match self {
             Site::QoderCn | Site::QwenworkCn => "cn",
-            Site::QoderIntl => "global",
+            Site::QoderIntl | Site::QwenworkIntl => "global",
         }
     }
 
@@ -180,7 +197,7 @@ impl Site {
     pub fn edition(self) -> &'static str {
         match self {
             Site::QoderCn | Site::QwenworkCn => "cn",
-            Site::QoderIntl => "intl",
+            Site::QoderIntl | Site::QwenworkIntl => "intl",
         }
     }
 
@@ -196,6 +213,7 @@ impl Site {
             Site::QoderCn => "qoder-cn",
             Site::QoderIntl => "qoder-global",
             Site::QwenworkCn => "qwenwork-cn",
+            Site::QwenworkIntl => "qwenwork-intl",
         }
     }
 
@@ -254,6 +272,7 @@ impl Site {
             Site::QoderCn => "https://qoder.com.cn",
             Site::QoderIntl => "https://qoder.com",
             Site::QwenworkCn => "https://gateway.qwenwork.cn",
+            Site::QwenworkIntl => "https://gateway.qwenwork.ai",
         }
     }
 
@@ -266,6 +285,7 @@ impl Site {
             Site::QoderCn => "https://openapi.qoder.com.cn",
             Site::QoderIntl => "https://openapi.qoder.sh",
             Site::QwenworkCn => "https://gateway.qwenwork.cn",
+            Site::QwenworkIntl => "https://gateway.qwenwork.ai",
         }
     }
 
@@ -275,6 +295,7 @@ impl Site {
             Site::QoderCn => "https://gateway.qoder.com.cn/",
             Site::QoderIntl => "https://api3.qoder.sh/",
             Site::QwenworkCn => "https://gateway.qwenwork.cn/",
+            Site::QwenworkIntl => "https://gateway.qwenwork.ai/",
         }
     }
 
@@ -320,6 +341,8 @@ impl Site {
             Site::QoderCn | Site::QoderIntl => None,
             // 桌面客户端的；与 Qoder CN 的 CLI 生产 client_id 逐字相同
             Site::QwenworkCn => Some("e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"),
+            // 国际版桌面客户端的（上游 3.5 / EchoBird `Edition::QwenWork`）
+            Site::QwenworkIntl => Some("cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a"),
         }
     }
 
@@ -328,6 +351,7 @@ impl Site {
         match self {
             Site::QoderCn | Site::QoderIntl => None,
             Site::QwenworkCn => Some("qwenwork-cn://"),
+            Site::QwenworkIntl => Some("qwenwork://"),
         }
     }
 
@@ -340,6 +364,10 @@ impl Site {
                 "qoder.com.cn".to_string(),
             ],
             Site::QwenworkCn => vec!["qwenwork.cn".to_string(), "gateway.qwenwork.cn".to_string()],
+            Site::QwenworkIntl => vec![
+                "qwenwork.ai".to_string(),
+                "gateway.qwenwork.ai".to_string(),
+            ],
         }
     }
 
@@ -350,7 +378,7 @@ impl Site {
         match self {
             Site::QoderCn | Site::QoderIntl => COSY_VERSION_QODER,
             // dumate2api：1.1.0 桌面端实测 1.1.52
-            Site::QwenworkCn => "1.1.52",
+            Site::QwenworkCn | Site::QwenworkIntl => "1.1.52",
         }
     }
 
@@ -358,7 +386,7 @@ impl Site {
     pub fn cosy_client_type(self) -> &'static str {
         match self {
             Site::QoderCn | Site::QoderIntl => "5",
-            Site::QwenworkCn => "6",
+            Site::QwenworkCn | Site::QwenworkIntl => "6",
         }
     }
 
@@ -369,7 +397,7 @@ impl Site {
     pub fn cosy_data_policy(self) -> &'static str {
         match self {
             Site::QoderCn | Site::QoderIntl => "disagree",
-            Site::QwenworkCn => "agree",
+            Site::QwenworkCn | Site::QwenworkIntl => "agree",
         }
     }
 
@@ -409,7 +437,7 @@ impl Site {
     pub fn session_type(self) -> &'static str {
         match self {
             Site::QoderCn | Site::QoderIntl => "qodercli",
-            Site::QwenworkCn => "qoder_work",
+            Site::QwenworkCn | Site::QwenworkIntl => "qoder_work",
         }
     }
 
@@ -417,7 +445,7 @@ impl Site {
     pub fn business_product(self) -> &'static str {
         match self {
             Site::QoderCn | Site::QoderIntl => "cli",
-            Site::QwenworkCn => "qoder_work",
+            Site::QwenworkCn | Site::QwenworkIntl => "qoder_work",
         }
     }
 
@@ -425,7 +453,7 @@ impl Site {
     pub fn business_version(self) -> &'static str {
         match self {
             Site::QoderCn | Site::QoderIntl => "1.0.0",
-            Site::QwenworkCn => self.cosy_version(),
+            Site::QwenworkCn | Site::QwenworkIntl => self.cosy_version(),
         }
     }
 
@@ -444,7 +472,7 @@ impl Site {
     pub fn user_info_path(self) -> &'static str {
         match self {
             Site::QoderCn | Site::QoderIntl => USER_INFO_PATH,
-            Site::QwenworkCn => ACCOUNT_CONTEXT_PATH,
+            Site::QwenworkCn | Site::QwenworkIntl => ACCOUNT_CONTEXT_PATH,
         }
     }
 
@@ -464,14 +492,14 @@ impl Site {
     pub fn wallets_path(self) -> Option<&'static str> {
         match self {
             Site::QwenworkCn => Some(WALLETS_PATH),
-            Site::QoderCn | Site::QoderIntl => None,
+            Site::QoderCn | Site::QoderIntl | Site::QwenworkIntl => None,
         }
     }
 
     /// 续期请求体里的 `target`（`None` = 只发 `refresh_token`）。
     pub fn refresh_target(self) -> Option<&'static str> {
         match self {
-            Site::QwenworkCn => Some("c"),
+            Site::QwenworkCn | Site::QwenworkIntl => Some("c"),
             Site::QoderCn | Site::QoderIntl => None,
         }
     }
@@ -535,7 +563,7 @@ impl Site {
         // 不是截断），所以这种声明只能如实写，不能往上抬。
         const QWENWORK_MAX_INPUT: i64 = 1_024_000;
         match self {
-            Site::QwenworkCn => QWENWORK_MAX_INPUT,
+            Site::QwenworkCn | Site::QwenworkIntl => QWENWORK_MAX_INPUT,
             Site::QoderCn | Site::QoderIntl => 0,
         }
     }
@@ -717,25 +745,33 @@ mod tests {
             assert_eq!(Site::from_kind(site.kind()), Some(site));
             assert!(!site.provider_id().is_empty());
         }
-        // 三家两两不同，且 id 与注册表逐字一致
+        // 四家两两不同，且 id 与注册表逐字一致
         let ids: Vec<&str> = Site::ALL.iter().map(|site| site.provider_id()).collect();
-        assert_eq!(ids, vec!["qoder", "qoder-intl", "qwenwork"]);
+        assert_eq!(
+            ids,
+            vec!["qoder", "qoder-intl", "qwenwork", "qwenwork-intl"]
+        );
     }
 
     #[test]
     fn qwenwork_never_shares_a_host_with_qoder() {
-        let qwenwork = Site::QwenworkCn;
-        for qoder in [Site::QoderCn, Site::QoderIntl] {
-            assert_ne!(qwenwork.gateway(), qoder.gateway());
-            assert_ne!(qwenwork.open_api(), qoder.open_api());
-            assert_ne!(qwenwork.web_origin(), qoder.web_origin());
+        for qwenwork in [Site::QwenworkCn, Site::QwenworkIntl] {
+            for qoder in [Site::QoderCn, Site::QoderIntl] {
+                assert_ne!(qwenwork.gateway(), qoder.gateway());
+                assert_ne!(qwenwork.open_api(), qoder.open_api());
+                assert_ne!(qwenwork.web_origin(), qoder.web_origin());
+            }
+            // 千问办公三项同主机（它把网页 / 账号 / 网关放一台）
+            assert_eq!(
+                qwenwork.gateway().trim_end_matches('/'),
+                qwenwork.open_api()
+            );
+            assert_eq!(qwenwork.open_api(), qwenwork.web_origin());
         }
-        // 千问办公三项同主机（它把网页 / 账号 / 网关放一台）
-        assert_eq!(
-            qwenwork.gateway().trim_end_matches('/'),
-            qwenwork.open_api()
-        );
-        assert_eq!(qwenwork.open_api(), qwenwork.web_origin());
+        // 国际版的三项差异逐字钉住（上游 3.5 + EchoBird 常量）
+        assert_eq!(Site::QwenworkIntl.web_origin(), "https://gateway.qwenwork.ai");
+        assert_eq!(Site::QwenworkIntl.open_api(), "https://gateway.qwenwork.ai");
+        assert_eq!(Site::QwenworkIntl.gateway(), "https://gateway.qwenwork.ai/");
     }
 
     #[test]
@@ -748,27 +784,29 @@ mod tests {
             assert!(qoder.cosy_scene().is_none());
             assert!(qoder.wallets_path().is_none());
         }
-        // 千问办公：session_type=qoder_work ↔ client_type=6，且三个 business 头都有
-        let qwenwork = Site::QwenworkCn;
-        assert_eq!(qwenwork.session_type(), "qoder_work");
-        assert_eq!(qwenwork.cosy_client_type(), "6");
-        assert_eq!(qwenwork.business_product(), "qoder_work");
-        assert_eq!(qwenwork.business_version(), qwenwork.cosy_version());
-        assert_eq!(qwenwork.cosy_scene(), Some("qwork"));
-        assert_eq!(qwenwork.cosy_business_product(), Some("qoder_work"));
-        assert_eq!(qwenwork.cosy_business_type(), Some("agent"));
+        // 千问办公两版：session_type=qoder_work ↔ client_type=6，三个 business 头都有
+        for qwenwork in [Site::QwenworkCn, Site::QwenworkIntl] {
+            assert_eq!(qwenwork.session_type(), "qoder_work");
+            assert_eq!(qwenwork.cosy_client_type(), "6");
+            assert_eq!(qwenwork.business_product(), "qoder_work");
+            assert_eq!(qwenwork.business_version(), qwenwork.cosy_version());
+            assert_eq!(qwenwork.cosy_scene(), Some("qwork"));
+            assert_eq!(qwenwork.cosy_business_product(), Some("qoder_work"));
+            assert_eq!(qwenwork.cosy_business_type(), Some("agent"));
+        }
     }
 
     #[test]
     fn only_qwenwork_has_the_wider_model_config_and_wallets() {
-        assert_eq!(
-            Site::QwenworkCn.model_config_style(),
-            ModelConfigStyle::Qwenwork
-        );
-        assert_eq!(Site::QwenworkCn.model_scene(), Some("qwork"));
-        assert!(Site::QwenworkCn.list_all_models());
+        for qwenwork in [Site::QwenworkCn, Site::QwenworkIntl] {
+            assert_eq!(qwenwork.model_config_style(), ModelConfigStyle::Qwenwork);
+            assert_eq!(qwenwork.model_scene(), Some("qwork"));
+            assert!(qwenwork.list_all_models());
+            assert!(qwenwork.max_input_tokens() > 0);
+        }
+        // 钱包只有国内版有（上游 3.5 明确国际版未取证）
         assert!(Site::QwenworkCn.wallets_path().is_some());
-        assert!(Site::QwenworkCn.max_input_tokens() > 0);
+        assert!(Site::QwenworkIntl.wallets_path().is_none());
 
         for qoder in [Site::QoderCn, Site::QoderIntl] {
             assert_eq!(qoder.model_config_style(), ModelConfigStyle::Qoder);
@@ -781,9 +819,11 @@ mod tests {
     #[test]
     fn qwenwork_has_no_pat_no_checkin_and_no_job_token() {
         // 这三条决定了界面上的入口：给一个一定失败的按钮比不给更糟
-        assert!(Site::QwenworkCn.device_only());
-        assert!(!Site::QwenworkCn.supports_pat());
-        assert!(!Site::QwenworkCn.supports_checkin());
+        for qwenwork in [Site::QwenworkCn, Site::QwenworkIntl] {
+            assert!(qwenwork.device_only());
+            assert!(!qwenwork.supports_pat());
+            assert!(!qwenwork.supports_checkin());
+        }
         assert!(Site::QoderCn.supports_pat());
         assert!(Site::QoderIntl.supports_checkin());
     }
@@ -799,6 +839,11 @@ mod tests {
             Some("e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb")
         );
         assert_eq!(Site::QwenworkCn.device_redirect(), Some("qwenwork-cn://"));
+        assert_eq!(
+            Site::QwenworkIntl.device_client_id(),
+            Some("cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a")
+        );
+        assert_eq!(Site::QwenworkIntl.device_redirect(), Some("qwenwork://"));
         // 授权页地址必须落在本家允许的域名里（否则会被自己的白名单拦掉）
         for site in Site::ALL {
             let url = url::Url::parse(&site.device_login_url()).expect("授权地址可解析");
@@ -841,6 +886,7 @@ mod tests {
         assert_eq!(Site::QoderCn.account_id_prefix(), "qoder-cn");
         assert_eq!(Site::QoderIntl.account_id_prefix(), "qoder-global");
         assert_eq!(Site::QwenworkCn.account_id_prefix(), "qwenwork-cn");
+        assert_eq!(Site::QwenworkIntl.account_id_prefix(), "qwenwork-intl");
     }
 
     /// 账号记录的站点只认 provider id：千问办公与 Qoder 中国版的 `mode` 都是
@@ -855,6 +901,12 @@ mod tests {
 
         let intl = serde_json::json!({ "provider": "qoder-intl", "mode": "cn" });
         assert_eq!(Site::from_record(&intl).expect("国际版"), Site::QoderIntl);
+
+        let qwenwork_intl = serde_json::json!({ "provider": "qwenwork-intl", "mode": "global" });
+        assert_eq!(
+            Site::from_record(&qwenwork_intl).expect("千问办公国际版"),
+            Site::QwenworkIntl
+        );
 
         // 没有 provider（手工粘贴的凭证）才回落历史口径
         let pasted = serde_json::json!({ "mode": "cn" });

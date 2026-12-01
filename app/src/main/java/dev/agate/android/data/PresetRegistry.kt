@@ -417,6 +417,12 @@ object PresetRegistry {
             "qwenwork", "千问办公 国内版", "设备授权登录", LoginKind.WEBVIEW,
             listOf(AuthChannel.DEVICE_CODE, AuthChannel.EXTERNAL),
         ),
+        // 国际版只换站点三项身份（主机 / client_id / redirect_uri），设备授权链路同上；
+        // 两版都没有 PAT，所以不给 PASTE 通道
+        ProviderPreset(
+            "qwenwork-intl", "千问办公 国际版", "设备授权登录", LoginKind.WEBVIEW,
+            listOf(AuthChannel.DEVICE_CODE, AuthChannel.EXTERNAL),
+        ),
     )
 
     fun byId(id: String): ProviderPreset? = ALL.firstOrNull { it.id == id }

@@ -84,8 +84,9 @@ use self::stream::SseEvent;
 
 /// Qoder 适配器：**按站点参数化**（与 ZCode / Accio / AutoClaw 同款）。
 ///
-/// 拆家后三个站点是三家 provider（`qoder` 中国版 / `qoder-intl` 国际版 /
-/// `qwenwork` 千问办公国内版），三个静态实例由 `adapter_for` 按 kind 给出；
+/// 拆家后四个站点是四家 provider（`qoder` 中国版 / `qoder-intl` 国际版 /
+/// `qwenwork` 千问办公国内版 / `qwenwork-intl` 国际版），四个静态实例由
+/// `adapter_for` 按 kind 给出；
 /// 站点 → 身份的互查在 `endpoints::Site`。适配器内部的链路（凭证、转发、
 /// 签到）仍以凭证里的站点为准 —— 拆家迁移保证了记录的 provider 与站点一致，
 /// 这里的 `site` 用于「队首可用账号」的选取范围与模型清单的归属。
@@ -101,6 +102,10 @@ pub static QODER_INTL_ADAPTER: QoderAdapter = QoderAdapter {
 /// 千问办公国内版：与 Qoder 共用同一份实现（同一套协议栈，按站点参数化）。
 pub static QWENWORK_ADAPTER: QoderAdapter = QoderAdapter {
     site: Site::QwenworkCn,
+};
+/// 千问办公国际版：同一份实现、另一站点（三项身份差异见 `endpoints`）
+pub static QWENWORK_INTL_ADAPTER: QoderAdapter = QoderAdapter {
+    site: Site::QwenworkIntl,
 };
 
 /// 映射上绑的思考等级注入到请求体的哪个键。

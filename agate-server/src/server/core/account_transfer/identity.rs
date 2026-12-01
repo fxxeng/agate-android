@@ -214,7 +214,8 @@ pub(super) fn identity_of_item(
     // Qoder：地区 + userId 两段身份（与 `qoder_accounts` 添加路径的判重口径
     // Qoder 系：**站点 + userId** 两段身份（与 `qoder_accounts` 添加路径的判重
     // 口径一致 —— 只按 userId 会把同一个人在不同站点的账号并成一条）。
-    // 拆家后三个站点是三家 provider（`qoder` / `qoder-intl` / `qwenwork`），
+    // 拆家后四个站点是四家 provider（`qoder` / `qoder-intl` / `qwenwork` /
+    // `qwenwork-intl`），
     // 判据按家族走；站点直接取 **provider id**（它是权威，且 `mode` 只有
     // `cn` / `global` 两档，分不开 qoder 与 qwenwork），`mode` / `edition`
     // 只用来核对 —— 冲突或非法的记录视为无法识别。
@@ -466,11 +467,16 @@ mod tests {
             .expect("千问办公应识别出身份");
         let intl = identity_of_item("qoder-intl", &item(json!({"userId": "u1"})))
             .expect("国际版（缺 mode）应识别出身份");
+        let qwenwork_intl =
+            identity_of_item("qwenwork-intl", &item(json!({"userId": "u1", "mode": "global"})))
+                .expect("千问办公国际版应识别出身份");
         assert_ne!(qoder_cn, qwenwork, "两家产品绝不能并成一条");
         assert_ne!(qoder_cn, intl, "两个地区绝不能并成一条");
+        assert_ne!(qwenwork, qwenwork_intl, "千问办公两版也不能并成一条");
         // 同一个人的两个站点：身份必须带 provider，而不是只带地区
         assert!(qwenwork.starts_with("qwenwork:"));
         assert!(intl.starts_with("qoder-intl:"));
+        assert!(qwenwork_intl.starts_with("qwenwork-intl:"));
         // 兼容字段与 provider 冲突 → 不可信（不猜、不并）
         assert!(
             identity_of_item("qwenwork", &item(json!({"userId": "u1", "mode": "global"}))).is_err()
@@ -480,6 +486,10 @@ mod tests {
             &item(json!({"userId": "u1", "edition": "cn"}))
         )
         .is_err());
+        assert!(
+            identity_of_item("qwenwork-intl", &item(json!({"userId": "u1", "mode": "cn"})))
+                .is_err()
+        );
         // 值非法 → 拒绝；空串 → 「没有看法」，按 provider 走（历史落盘里
         // "没写"与"写空"是同一件事）
         assert!(identity_of_item("qoder", &item(json!({"userId": "u1", "mode": "火星"}))).is_err());

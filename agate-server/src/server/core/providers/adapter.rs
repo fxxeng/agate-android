@@ -1164,6 +1164,7 @@ pub fn adapter_for(kind: ProviderKind) -> &'static dyn ProviderAdapter {
         ProviderKind::QoderIntl => &super::qoder::QODER_INTL_ADAPTER,
         // 千问办公与 Qoder 共用同一份实现（同一套协议栈，按站点参数化）
         ProviderKind::Qwenwork => &super::qoder::QWENWORK_ADAPTER,
+        ProviderKind::QwenworkIntl => &super::qoder::QWENWORK_INTL_ADAPTER,
         ProviderKind::Chatglm => &super::chatglm::CHATGLM_ADAPTER,
         ProviderKind::CodeArts => &super::codearts::CODEARTS_ADAPTER,
         // Cline 的两个额度池是两个 provider、两个实例（同一份实现的按池
@@ -1275,6 +1276,8 @@ pub fn implemented_kinds() -> Vec<ProviderKind> {
         // 必须在列表里 —— 否则它的目录刷新永远不会被调度，清单停在
         // `qwenwork_fallback()` 那三条（这就是本轮单测抓到的那类静默故障）。
         ProviderKind::Qwenwork,
+        // 千问办公国际版同样要有自己的刷新排期与缓存槽（SCOPE_QWENWORK_INTL）
+        ProviderKind::QwenworkIntl,
         ProviderKind::ClineFree,
         ProviderKind::ClinePass,
         // Accio 的两个地区各算一家（同一份实现、两套账号与目录缓存）
