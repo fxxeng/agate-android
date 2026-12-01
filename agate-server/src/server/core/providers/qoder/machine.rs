@@ -155,10 +155,7 @@ mod tests {
         assert_eq!(file_name(Site::QoderCn), file_name(Site::QoderIntl));
         // 千问办公两地区也按设备隔离；国内版继续用旧文件，不迁移已有指纹。
         assert_ne!(slot(Site::QwenworkCn), slot(Site::QwenworkIntl));
-        assert_ne!(
-            file_name(Site::QwenworkCn),
-            file_name(Site::QwenworkIntl)
-        );
+        assert_ne!(file_name(Site::QwenworkCn), file_name(Site::QwenworkIntl));
     }
 
     /// 生成的 UUID 必须是标准形态（带横线、版本位 4）：上游按 UUID 解析
