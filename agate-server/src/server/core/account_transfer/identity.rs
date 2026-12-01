@@ -467,9 +467,11 @@ mod tests {
             .expect("千问办公应识别出身份");
         let intl = identity_of_item("qoder-intl", &item(json!({"userId": "u1"})))
             .expect("国际版（缺 mode）应识别出身份");
-        let qwenwork_intl =
-            identity_of_item("qwenwork-intl", &item(json!({"userId": "u1", "mode": "global"})))
-                .expect("千问办公国际版应识别出身份");
+        let qwenwork_intl = identity_of_item(
+            "qwenwork-intl",
+            &item(json!({"userId": "u1", "mode": "global"})),
+        )
+        .expect("千问办公国际版应识别出身份");
         assert_ne!(qoder_cn, qwenwork, "两家产品绝不能并成一条");
         assert_ne!(qoder_cn, intl, "两个地区绝不能并成一条");
         assert_ne!(qwenwork, qwenwork_intl, "千问办公两版也不能并成一条");
@@ -486,10 +488,11 @@ mod tests {
             &item(json!({"userId": "u1", "edition": "cn"}))
         )
         .is_err());
-        assert!(
-            identity_of_item("qwenwork-intl", &item(json!({"userId": "u1", "mode": "cn"})))
-                .is_err()
-        );
+        assert!(identity_of_item(
+            "qwenwork-intl",
+            &item(json!({"userId": "u1", "mode": "cn"}))
+        )
+        .is_err());
         // 值非法 → 拒绝；空串 → 「没有看法」，按 provider 走（历史落盘里
         // "没写"与"写空"是同一件事）
         assert!(identity_of_item("qoder", &item(json!({"userId": "u1", "mode": "火星"}))).is_err());
