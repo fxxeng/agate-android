@@ -188,7 +188,7 @@ pub async fn exchange_pat(
 }
 
 /// 手动添加的凭证准备。`site` 来自 **provider 身份**（调用方从 kind 反查）——
-/// 拆家后界面上是三张卡片，点哪张就落哪一站；payload 里的 `mode` 只是兼容
+/// 拆家后界面上是四张卡片，点哪张就落哪一站；payload 里的 `mode` 只是兼容
 /// 字段，不再当权威（两边不一致时以 provider 为准，见 `add_qoder_account`）。
 pub async fn prepare_account(payload: &Value, site: Site) -> Result<Credentials, GatewayError> {
     if payload.get("importDesktop").and_then(Value::as_bool) == Some(true) {

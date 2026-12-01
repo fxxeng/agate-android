@@ -496,7 +496,7 @@ pub fn build_upstream_body(
     });
     // Qoder 后台按 business.model_key 归属模型；缺失时可能静默回落到 Auto，
     // 用户明明选了具体模型却拿到另一个模型的回答。千问办公不读这个字段。
-    if !matches!(site, Site::QwenworkCn) {
+    if !matches!(site, Site::QwenworkCn | Site::QwenworkIntl) {
         if let Some(business) = payload.get_mut("business").and_then(Value::as_object_mut) {
             business.insert(
                 "model_key".to_string(),

@@ -115,7 +115,10 @@ pub(crate) fn refresh_meta(kind: ProviderKind) -> (bool, i64) {
         // 拆家后每个站点各查**自己那一格**缓存（「来源 / 更新日期」列如实分开，
         // 不再取各家的最大值 —— 那会让几家显示同一次拉取时刻）。
         // 千问办公与 Qoder 同模块但不同站点、不同缓存槽（`catalog_cache::SCOPE_QWENWORK`）。
-        ProviderKind::Qoder | ProviderKind::QoderIntl | ProviderKind::Qwenwork => {
+        ProviderKind::Qoder
+        | ProviderKind::QoderIntl
+        | ProviderKind::Qwenwork
+        | ProviderKind::QwenworkIntl => {
             let site = super::qoder::endpoints::Site::from_kind(kind)
                 .unwrap_or(super::qoder::endpoints::Site::QoderCn);
             (

@@ -68,6 +68,9 @@ object ProviderIcons {
         "quwork" to R.drawable.provider_quwork,
         // 灵犀（WPS）：上游 assets/lingxi.png。
         "lingxi" to R.drawable.provider_lingxi,
+        // 千问办公两版共用：上游插件包 assets/qwenwork.svg（Magpie/Lobe Icons,
+        // MIT）转成 256px PNG；normalize() 把 qwenwork-intl 折成 qwenwork。
+        "qwenwork" to R.drawable.provider_qwenwork,
     )
 
     /**

@@ -463,15 +463,17 @@ fn entry(
     model
 }
 
-/// 内部状态：每个站点一份远程清单（Qoder 两地 + 千问办公国内版）。
+/// 内部状态：每个站点一份远程清单（Qoder 两地 + 千问办公两地）。
 #[derive(Default, Clone)]
 struct CatalogState {
     global: Vec<Value>,
     cn: Vec<Value>,
     qwenwork: Vec<Value>,
+    qwenwork_intl: Vec<Value>,
     global_fetched_at: i64,
     cn_fetched_at: i64,
     qwenwork_fetched_at: i64,
+    qwenwork_intl_fetched_at: i64,
 }
 
 /// 站点 → 它那份清单与时间（唯一分流，避免每处 match 都漏第三格）。
@@ -481,6 +483,7 @@ impl CatalogState {
             Site::QoderIntl => (&self.global, self.global_fetched_at),
             Site::QoderCn => (&self.cn, self.cn_fetched_at),
             Site::QwenworkCn => (&self.qwenwork, self.qwenwork_fetched_at),
+            Site::QwenworkIntl => (&self.qwenwork_intl, self.qwenwork_intl_fetched_at),
         }
     }
 
@@ -489,6 +492,7 @@ impl CatalogState {
             Site::QoderIntl => (&mut self.global, &mut self.global_fetched_at),
             Site::QoderCn => (&mut self.cn, &mut self.cn_fetched_at),
             Site::QwenworkCn => (&mut self.qwenwork, &mut self.qwenwork_fetched_at),
+            Site::QwenworkIntl => (&mut self.qwenwork_intl, &mut self.qwenwork_intl_fetched_at),
         }
     }
 
@@ -497,6 +501,7 @@ impl CatalogState {
             Site::QoderIntl => catalog_cache::SCOPE_QODER_GLOBAL,
             Site::QoderCn => catalog_cache::SCOPE_QODER_CN,
             Site::QwenworkCn => catalog_cache::SCOPE_QWENWORK,
+            Site::QwenworkIntl => catalog_cache::SCOPE_QWENWORK_INTL,
         }
     }
 }
@@ -679,6 +684,7 @@ pub fn remote_refreshed(site: Site) -> bool {
         Site::QoderIntl => !state.global.is_empty(),
         Site::QoderCn => !state.cn.is_empty(),
         Site::QwenworkCn => !state.qwenwork.is_empty(),
+        Site::QwenworkIntl => !state.qwenwork_intl.is_empty(),
     }
 }
 
@@ -693,6 +699,7 @@ pub fn last_refreshed_at(site: Site) -> i64 {
         Site::QoderIntl => state.global_fetched_at,
         Site::QoderCn => state.cn_fetched_at,
         Site::QwenworkCn => state.qwenwork_fetched_at,
+        Site::QwenworkIntl => state.qwenwork_intl_fetched_at,
     }
 }
 
@@ -713,6 +720,7 @@ pub async fn refresh(
             Site::QoderIntl => (&state.global, state.global_fetched_at),
             Site::QoderCn => (&state.cn, state.cn_fetched_at),
             Site::QwenworkCn => (&state.qwenwork, state.qwenwork_fetched_at),
+            Site::QwenworkIntl => (&state.qwenwork_intl, state.qwenwork_intl_fetched_at),
         };
         if !models.is_empty() && logging::now_ms() - fetched_at < CACHE_TTL_MS {
             return ModelRefreshOutcome::unchanged();

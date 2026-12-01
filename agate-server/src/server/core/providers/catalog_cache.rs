@@ -77,6 +77,8 @@ pub const SCOPE_QODER_CN: &str = "qoderCn";
 /// 千问办公国内版（与 Qoder 同一套目录接口，但场景与条目形状不同，
 /// 因此单独一份缓存 —— 共用一个作用域会让两家的清单互相覆盖）
 pub const SCOPE_QWENWORK: &str = "qwenwork";
+/// 千问办公国际版（与国内版同一套接口，**另一份场景缓存**）
+pub const SCOPE_QWENWORK_INTL: &str = "qwenworkIntl";
 /// CatPaw（`/api/agent/maas/model-types`）
 pub const SCOPE_CATPAW: &str = "catpaw";
 /// 智谱清言的远程模型目录（`operation/detail?tag=available_models`）
@@ -128,6 +130,9 @@ pub const ALL_SCOPES: &[&str] = &[
     SCOPE_RACCOON,
     SCOPE_QODER_GLOBAL,
     SCOPE_QODER_CN,
+    // 千问办公两版此前漏登记：缓存写进去了但启动日志不汇报（静默故障）
+    SCOPE_QWENWORK,
+    SCOPE_QWENWORK_INTL,
     SCOPE_CATPAW,
     SCOPE_AUTOCLAW_CN,
     SCOPE_AUTOCLAW_INTL,
@@ -319,7 +324,7 @@ mod tests {
     fn all_scopes_size_matches_declared_scopes() {
         assert_eq!(
             ALL_SCOPES.len(),
-            28,
+            30,
             "新增 scope 后请同步本数字与 ALL_SCOPES"
         );
         for scope in ALL_SCOPES {

@@ -290,8 +290,8 @@ pub async fn login_start(State(state): State<ServerState>, body: Bytes) -> Respo
             }
         }
     }
-    // Qoder / 千问办公：设备授权，三站同构。界面上是三张卡片（`qoder` /
-    // `qoder-intl` / `qwenwork`），点哪张就发哪个 provider id —— 站点由
+    // Qoder / 千问办公：设备授权，四站同构。界面上是四张卡片（`qoder` /
+    // `qoder-intl` / `qwenwork` / `qwenwork-intl`），点哪张就发哪个 provider id —— 站点由
     // **provider id** 反查（与下面 ZCode 同一条理由：`edition` 是前端回显字段，
     // 拿它定站点会让几张卡片共用一个表单时串味）。
     if let Some(site) = crate::server::core::providers::qoder::endpoints::Site::from_kind(kind) {

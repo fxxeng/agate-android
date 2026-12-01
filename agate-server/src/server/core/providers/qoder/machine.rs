@@ -45,8 +45,8 @@ fn file_name(site: Site) -> &'static str {
 
 /// 官方客户端自己那份标识的候选位置（按优先级）。
 ///
-/// 千问办公国内版的客户端目录是 `.qoderworkcn`（它的产品内部名就是
-/// 「qoderwork」）。
+/// 千问办公国内版的客户端目录是 `.qoderworkcn`，国际版是 `.qoderwork`
+/// （上游 3.5 的 `machine.rs` 同款；产品内部名都是「qoderwork」）。
 fn client_candidates(site: Site) -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -55,9 +55,14 @@ fn client_candidates(site: Site) -> Vec<PathBuf> {
         return Vec::new();
     };
     if site.is_qwenwork() {
+        let dir = if site == Site::QwenworkCn {
+            ".qoderworkcn"
+        } else {
+            ".qoderwork"
+        };
         vec![
-            home.join(".qoderworkcn").join(".auth/machine_id"),
-            home.join(".qoderworkcn").join("machine_id"),
+            home.join(dir).join(".auth/machine_id"),
+            home.join(dir).join("machine_id"),
         ]
     } else {
         vec![
