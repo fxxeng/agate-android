@@ -320,7 +320,9 @@ fn machine_os() -> String {
     } else {
         "x86_64"
     };
-    let platform = if cfg!(target_os = "macos") {
+    let platform = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
         "darwin"
     } else {
         "linux"
@@ -416,4 +418,14 @@ fn rsa_encrypt_base64(plaintext: &str) -> Result<String, GatewayError> {
 /// 生成一个不可猜测的 UUID v4（供会话/记录标识使用）。
 pub fn random_uuid() -> Result<String, GatewayError> {
     machine::random_uuid()
+}
+
+#[cfg(all(test, windows))]
+mod machine_os_tests {
+    use super::*;
+
+    #[test]
+    fn windows_identity_is_not_linux() {
+        assert_eq!(machine_os(), "x86_64_windows");
+    }
 }

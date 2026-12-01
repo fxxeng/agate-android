@@ -121,7 +121,7 @@ impl Credentials {
         }
         validate_identity(&self.user_id)?;
         if self.machine_id.is_empty() {
-            self.machine_id = super::machine::machine_id()?;
+            self.machine_id = super::machine::machine_id_for(self.site)?;
         }
         validate_identity(&self.machine_id)?;
         // 刷新串的两段后缀固定是「用户 | 设备」（PAT 来源是「pat | PAT | 作业刷新

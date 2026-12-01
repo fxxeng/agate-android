@@ -752,7 +752,18 @@ pub async fn refresh(
     let payload = match outcome {
         Ok(response) => {
             if !response.ok {
-                return ModelRefreshOutcome::failed(format!("上游返回 HTTP {}", response.status));
+                let message = match response.status {
+                    401 | 403 => format!(
+                        "上游返回 HTTP {}（登录态可能已过期或与地区不符）",
+                        response.status
+                    ),
+                    _ => format!("上游返回 HTTP {}", response.status),
+                };
+                return if matches!(response.status, 401 | 403) {
+                    ModelRefreshOutcome::failed_auth(message)
+                } else {
+                    ModelRefreshOutcome::failed(message)
+                };
             }
             response.payload.unwrap_or(Value::Null)
         }
