@@ -1372,6 +1372,9 @@ pub struct ModelRefreshOutcome {
     pub count: usize,
     /// 失败原因（`None` = 没失败：或成功，或本次按缓存/TTL 跳过）
     pub message: Option<String>,
+    /// 上游以 401/403 拒绝目录请求：调用方可强制续期后重试一次。
+    /// 不能用错误文案猜状态码，否则文案一改就会把重试语义弄丢。
+    pub auth_rejected: bool,
 }
 
 impl ModelRefreshOutcome {
@@ -1381,6 +1384,7 @@ impl ModelRefreshOutcome {
             refreshed: true,
             count,
             message: None,
+            auth_rejected: false,
         }
     }
 
@@ -1396,6 +1400,15 @@ impl ModelRefreshOutcome {
             refreshed: false,
             count: 0,
             message: Some(reason.into()),
+            auth_rejected: false,
+        }
+    }
+
+    /// 目录请求被上游拒绝鉴权；与普通失败分开，供适配器决定是否续期重试。
+    pub fn failed_auth(reason: impl Into<String>) -> Self {
+        Self {
+            auth_rejected: true,
+            ..Self::failed(reason)
         }
     }
 }

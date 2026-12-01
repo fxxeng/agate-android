@@ -23,23 +23,26 @@ use crate::server::errors::GatewayError;
 
 use super::endpoints::Site;
 
-/// 每个站点一份缓存（`0` = Qoder / `1` = 千问办公；见 [`slot`]）
-static MACHINE_IDS: Mutex<[Option<String>; 2]> = Mutex::new([None, None]);
+/// 每个产品 × 地区一份缓存（见 [`slot`]）。千问办公两地区曾共用一份，
+/// 国内版先登录时会把同一个 machineId 签进国际版目录请求，可能触发 403。
+static MACHINE_IDS: Mutex<[Option<String>; 4]> = Mutex::new([None, None, None, None]);
 
 fn slot(site: Site) -> usize {
-    if site.is_qwenwork() {
-        1
-    } else {
-        0
+    match site {
+        Site::QoderCn => 0,
+        Site::QoderIntl => 0,
+        Site::QwenworkCn => 1,
+        Site::QwenworkIntl => 2,
     }
 }
 
 /// 本插件数据目录里的标识文件名。
 fn file_name(site: Site) -> &'static str {
-    if site.is_qwenwork() {
-        "qwenwork-machine-id"
-    } else {
-        "qoder-machine-id"
+    match site {
+        Site::QoderCn | Site::QoderIntl => "qoder-machine-id",
+        // 国内版保留旧文件名，升级不能换掉已发布账号的设备指纹。
+        Site::QwenworkCn => "qwenwork-machine-id",
+        Site::QwenworkIntl => "qwenwork-intl-machine-id",
     }
 }
 
@@ -150,6 +153,12 @@ mod tests {
         // 两个 Qoder 地区共用（历史行为，改它会动到已发布账号的指纹）
         assert_eq!(slot(Site::QoderCn), slot(Site::QoderIntl));
         assert_eq!(file_name(Site::QoderCn), file_name(Site::QoderIntl));
+        // 千问办公两地区也按设备隔离；国内版继续用旧文件，不迁移已有指纹。
+        assert_ne!(slot(Site::QwenworkCn), slot(Site::QwenworkIntl));
+        assert_ne!(
+            file_name(Site::QwenworkCn),
+            file_name(Site::QwenworkIntl)
+        );
     }
 
     /// 生成的 UUID 必须是标准形态（带横线、版本位 4）：上游按 UUID 解析

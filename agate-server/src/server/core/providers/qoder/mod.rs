@@ -329,14 +329,35 @@ impl ProviderAdapter for QoderAdapter {
                 }
                 return ModelRefreshOutcome::failed("指定的账号不存在或不可用，请重新选择");
             };
-            let Ok(credentials) = credentials::Credentials::from_payload(&record) else {
-                return ModelRefreshOutcome::failed("Qoder 账号凭证无效，请重新登录或更新 PAT");
+            let (_, credentials) = match refresh::snapshot(store, self.site, account_id) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return ModelRefreshOutcome::failed(error.message),
             };
+            // 目录接口也曾直接用旧 access token 去打，403 后只报错、从不续期。
+            // 千问办公的访问令牌只在有效期内才能续（窗口 1 小时），所以必须
+            // **发请求前**先检查；没有刷新凭证的旧账号仍允许拿现有令牌试一次。
+            if credentials.can_refresh() {
+                credentials =
+                    match refresh::ensure_fresh(store, self.site, account_id, false).await {
+                    Ok(fresh) => fresh,
+                    Err(error) => return ModelRefreshOutcome::failed(error.message),
+                };
+            }
             let proxy = match auth::account_proxy(&record) {
                 Ok(proxy) => proxy,
                 Err(error) => return ModelRefreshOutcome::failed(error.message),
             };
-            models::refresh(&credentials, proxy.as_ref(), force).await
+            let outcome = models::refresh(&credentials, proxy.as_ref(), force).await;
+            // 403 不一定是过期，也可能是地区/权限不符。强制续期一次：续期成功
+            // 就重试目录；续期本身被拒则给出「重新登录」，不再反复拿旧令牌撞。
+            if outcome.auth_rejected && credentials.can_refresh() {
+                let fresh = match refresh::ensure_fresh(store, self.site, account_id, true).await {
+                    Ok(fresh) => fresh,
+                    Err(error) => return ModelRefreshOutcome::failed(error.message),
+                };
+                return models::refresh(&fresh, proxy.as_ref(), true).await;
+            }
+            outcome
         })
     }
 
