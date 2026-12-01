@@ -364,10 +364,9 @@ impl Site {
                 "qoder.com.cn".to_string(),
             ],
             Site::QwenworkCn => vec!["qwenwork.cn".to_string(), "gateway.qwenwork.cn".to_string()],
-            Site::QwenworkIntl => vec![
-                "qwenwork.ai".to_string(),
-                "gateway.qwenwork.ai".to_string(),
-            ],
+            Site::QwenworkIntl => {
+                vec!["qwenwork.ai".to_string(), "gateway.qwenwork.ai".to_string()]
+            }
         }
     }
 
@@ -769,7 +768,10 @@ mod tests {
             assert_eq!(qwenwork.open_api(), qwenwork.web_origin());
         }
         // 国际版的三项差异逐字钉住（上游 3.5 + EchoBird 常量）
-        assert_eq!(Site::QwenworkIntl.web_origin(), "https://gateway.qwenwork.ai");
+        assert_eq!(
+            Site::QwenworkIntl.web_origin(),
+            "https://gateway.qwenwork.ai"
+        );
         assert_eq!(Site::QwenworkIntl.open_api(), "https://gateway.qwenwork.ai");
         assert_eq!(Site::QwenworkIntl.gateway(), "https://gateway.qwenwork.ai/");
     }
