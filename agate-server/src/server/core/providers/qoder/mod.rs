@@ -329,7 +329,7 @@ impl ProviderAdapter for QoderAdapter {
                 }
                 return ModelRefreshOutcome::failed("指定的账号不存在或不可用，请重新选择");
             };
-            let (_, credentials) = match refresh::snapshot(store, self.site, account_id) {
+            let (_, mut credentials) = match refresh::snapshot(store, self.site, account_id) {
                 Ok(snapshot) => snapshot,
                 Err(error) => return ModelRefreshOutcome::failed(error.message),
             };
@@ -337,8 +337,8 @@ impl ProviderAdapter for QoderAdapter {
             // 千问办公的访问令牌只在有效期内才能续（窗口 1 小时），所以必须
             // **发请求前**先检查；没有刷新凭证的旧账号仍允许拿现有令牌试一次。
             if credentials.can_refresh() {
-                credentials =
-                    match refresh::ensure_fresh(store, self.site, account_id, false).await {
+                credentials = match refresh::ensure_fresh(store, self.site, account_id, false).await
+                {
                     Ok(fresh) => fresh,
                     Err(error) => return ModelRefreshOutcome::failed(error.message),
                 };
