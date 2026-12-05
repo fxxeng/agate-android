@@ -81,7 +81,7 @@ impl ProviderAdapter for ZcodeAdapter {
     /// 现在清单只有官方目录一个事实来源：没有缓存就返回空，让界面显示「去获取
     /// 模型」，而不是拿一份过期清单冒充当前可用模型。
     fn list_models(&self) -> Vec<Value> {
-        super::catalog::cached(super::PLAN_CODING).unwrap_or_default()
+        super::catalog::cached_current().unwrap_or_default()
     }
 
     /// 映射上绑定的思考等级作为**默认档**注入（客户端自己点名了就让位）。

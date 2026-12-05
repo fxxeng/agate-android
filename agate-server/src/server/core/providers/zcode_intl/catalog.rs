@@ -119,6 +119,27 @@ pub fn cached(plan: &str) -> Option<Vec<Value>> {
     read_snapshot(key).map(|snapshot| snapshot.models.as_ref().clone())
 }
 
+/// 最近一次成功刷新落在哪个通道（进程级）。
+///
+/// `list_models()` 是同步函数、也没有账号上下文，无法知道界面上点的是哪一家账号的
+/// 哪条通道；但一次「获取模型」只刷新一条通道，把那次落地的通道记下来，列表就讀
+/// 同一个槽。否则活动套餐账号刷新后模型存进 `PLAN_START`、列表却去读 `PLAN_CODING`，
+/// 表现就是「提示拉取到了但清单是空的」。
+static LAST_PLAN: OnceLock<RwLock<&'static str>> = OnceLock::new();
+
+fn last_plan() -> &'static RwLock<&'static str> {
+    LAST_PLAN.get_or_init(|| RwLock::new(super::PLAN_CODING))
+}
+
+/// 列表读的缓存槽：跟随最近一次刷新；从未刷新过时按编码套餐（与缺省通道一致）。
+pub fn cached_current() -> Option<Vec<Value>> {
+    let plan = last_plan()
+        .read()
+        .map(|value| *value)
+        .unwrap_or(super::PLAN_CODING);
+    cached(plan)
+}
+
 /// 通道名 → 缓存键（只认那两个常量，其余按编码套餐收，与 `plan_of` 同口径）
 fn plan_key(plan: &str) -> &'static str {
     if plan.trim() == super::PLAN_START {
@@ -183,6 +204,10 @@ pub async fn refresh(
     }
     let count = models.len();
     write_snapshot(key, models);
+    // 列表与这次刷新读同一个槽（理由见 `LAST_PLAN`）。
+    if let Ok(mut guard) = last_plan().write() {
+        *guard = key;
+    }
     Ok(count)
 }
 
