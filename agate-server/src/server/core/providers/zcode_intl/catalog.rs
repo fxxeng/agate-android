@@ -23,9 +23,8 @@
 //! ── 按套餐通道取 providerId ─────────────────────────────────
 //! 同一个账号走两条通道时可用模型不同（见 `zcode::plan` 的模块头），配置里按
 //! `providerId` 分组：
-//!   · 编码套餐（默认）→ `account:bigmodel-individual-coding-plan`
-//!   · 套餐池（Start Plan）→ 先试 `account:bigmodel-start-plan`，空则退
-//!     `account:zai-start-plan`
+//!   · 编码套餐（默认）→ `account:zai-individual-coding-plan`
+//!   · 套餐池（Start Plan）→ `account:zai-start-plan`（国际版只有这一个）
 //!
 //! ── 套餐池额外按**账单**收窄 ────────────────────────────────
 //! 套餐池通道上，配置给的只是「这个通道理论上支持什么」；账号真正能用哪些由
@@ -131,11 +130,14 @@ fn plan_key(plan: &str) -> &'static str {
 
 /// 配置里本通道的 `providerId`（按通道二选一，见模块头）。
 fn provider_ids(plan: &str) -> &'static [&'static str] {
+    // 国际版官方配置里的 providerId 是 **`zai` 那一套**（上游 `wasm/zcode-intl/src/models.rs`
+    // 逐字：`account:zai-start-plan` / `account:zai-individual-coding-plan`）。
+    // 分叉时这里照抄了国内的 `bigmodel-*` —— 通道永远匹配不上，`configured()` 报
+    // 「通道在配置里完全没出现」，于是刷新必失败、清单为空。别再抄回去。
     if plan_key(plan) == super::PLAN_START {
-        // 套餐池：先试国内那个，空则退国际那个（上游同序）
-        &["account:bigmodel-start-plan", "account:zai-start-plan"]
+        &["account:zai-start-plan"]
     } else {
-        &["account:bigmodel-individual-coding-plan"]
+        &["account:zai-individual-coding-plan"]
     }
 }
 
@@ -497,6 +499,20 @@ mod vectors {
     use super::*;
 
     #[test]
+    fn intl_provider_ids_are_zai_not_bigmodel() {
+        // 这两条是国际版官方配置的通道名（上游 zcode-intl/models.rs 逐字）。
+        // 分叉时误抄国内 `bigmodel-*` 会让刷新永远失败，本地单测必须钉住。
+        assert_eq!(
+            provider_ids(super::super::PLAN_CODING),
+            &["account:zai-individual-coding-plan"]
+        );
+        assert_eq!(
+            provider_ids(super::super::PLAN_START),
+            &["account:zai-start-plan"]
+        );
+    }
+
+    #[test]
     fn a_channel_absent_from_the_config_is_an_error_not_an_empty_catalog() {
         let document = json!({
             "config": {
@@ -507,13 +523,10 @@ mod vectors {
             }
         });
         // 编码套餐的 providerId 不在配置里：报错，绝不落地空清单
-        assert!(configured(&document, &["account:bigmodel-individual-coding-plan"]).is_err());
-        // 套餐池的两个候选里有一个在，就拿得到
-        let models = configured(
-            &document,
-            &["account:bigmodel-start-plan", "account:zai-start-plan"],
-        )
-        .expect("套餐池的第二个候选在配置里");
+        assert!(configured(&document, &["account:zai-individual-coding-plan"]).is_err());
+        // 国际版套餐池只有 `zai-start-plan` 一个候选，配置里有它就拿得到
+        let models =
+            configured(&document, &["account:zai-start-plan"]).expect("套餐池的第二个候选在配置里");
         assert_eq!(1, models.len());
     }
 
@@ -522,12 +535,12 @@ mod vectors {
         let document = json!({
             "config": {
                 "providerConfigRules": {"providerRules": [
-                    {"providerId": "account:bigmodel-individual-coding-plan",
+                    {"providerId": "account:zai-individual-coding-plan",
                      "builtinModelIds": ["glm-5.3", "glm-4.6"]}
                 ]},
                 "modelConfigRules": {
                     "builtinProviderModelRules": [
-                        {"providerId": "account:bigmodel-individual-coding-plan",
+                        {"providerId": "account:zai-individual-coding-plan",
                          "modelId": "glm-4.6", "config": {"enabled": false}}
                     ],
                     "modelRules": [
@@ -540,8 +553,8 @@ mod vectors {
                 }
             }
         });
-        let models = configured(&document, &["account:bigmodel-individual-coding-plan"])
-            .expect("配置形状正确");
+        let models =
+            configured(&document, &["account:zai-individual-coding-plan"]).expect("配置形状正确");
         assert_eq!(1, models.len(), "被禁用的模型不出现");
         let model = &models[0];
         assert_eq!("glm-5.3", model["id"]);

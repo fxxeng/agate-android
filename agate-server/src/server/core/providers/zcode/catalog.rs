@@ -545,6 +545,20 @@ mod vectors {
     use super::*;
 
     #[test]
+    fn cn_provider_ids_are_bigmodel_first() {
+        // 国内官方配置的通道名（上游 zcode/models.rs 逐字）；套餐池先 bigmodel
+        // 再 zai，与国际版只有 zai 那一套刻意不同。
+        assert_eq!(
+            provider_ids(super::super::PLAN_CODING),
+            &["account:bigmodel-individual-coding-plan"]
+        );
+        assert_eq!(
+            provider_ids(super::super::PLAN_START),
+            &["account:bigmodel-start-plan", "account:zai-start-plan"]
+        );
+    }
+
+    #[test]
     fn only_the_fixed_cdn_is_downloadable() {
         assert!(allowed_config_url("https://cdn-zcode.z.ai/a/b.json").is_some());
         // 换协议 / 带凭据 / 带 fragment / 换域 —— 一律不下载
