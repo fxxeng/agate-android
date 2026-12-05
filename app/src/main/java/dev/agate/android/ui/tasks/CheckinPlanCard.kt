@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.agate.android.data.CheckinCenter
 import dev.agate.android.data.CheckinOps
+import dev.agate.android.data.ClaimVerificationOps
 import dev.agate.android.data.PresetRegistry
 import dev.agate.core.GatewayPrefs
 import dev.agate.android.ui.components.AgateBadge
@@ -49,9 +50,11 @@ import dev.agate.android.ui.components.StatCell
 import dev.agate.android.ui.components.AgateStatRow
 import dev.agate.android.ui.theme.AgateType
 import dev.agate.android.ui.theme.agateColors
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 /* ── 活动福利 ── */
 
@@ -60,6 +63,27 @@ private data class PendingClaim(val accountId: String, val name: String, val pla
 
 /** 一份已取到的风控配置（弹滑块所需）。 */
 private data class CaptchaCfg(val prefix: String, val region: String, val sceneId: String)
+
+/**
+ * 一次 broker 领取会话（`/api/zcode/claim-verification*`）。
+ *
+ * ── 为什么需要它 ──────────────────────────────────────────────
+ * 走 broker 时领取请求会**挂起**（内核 `prepare` 在等界面把验证结果交回来），
+ * 所以「发领取」与「跑滑块」是并发的两件事，需要一个共享的小状态把两边接起来：
+ * `requestId`（回传时要用）、`live`（领取返回后心跳就该停）。
+ *
+ * `clientId` 必须在整个会话里**稳定**：内核按它认「谁领走了这条任务」，
+ * 换了就等于换了个界面，回传会被判成不匹配。
+ */
+private class BrokerSession {
+    val clientId: String = "android-" + UUID.randomUUID().toString()
+
+    /** 领到的任务 id（回传时要用；null = 还没领到）。 */
+    var requestId: String? = null
+
+    /** 领取请求已返回（或会话结束）后置 false，心跳协程据此退出。 */
+    var live: Boolean = true
+}
 
 @Composable
 internal fun PlanCard(
@@ -73,6 +97,8 @@ internal fun PlanCard(
     val previews = remember { mutableStateMapOf<String, JSONArray>() }
     // 待弹滑块的任务 + 其配置：非 null 时才显示 ZcodeCaptchaSheet
     var pending by remember { mutableStateOf<Pair<PendingClaim, CaptchaCfg>?>(null) }
+    // 非 null = 这次领取走 broker（领取请求挂起等界面回传）；null = 走存量路
+    var broker by remember { mutableStateOf<BrokerSession?>(null) }
 
     fun preview(acc: CheckinCenter.PlanAccount) {
         val key = "${acc.id}:preview"
@@ -98,18 +124,8 @@ internal fun PlanCard(
         }
     }
 
-    /** 真正发领取请求。`param` / `region` 来自滑块；空串 = 上游此刻不要验证码。 */
-    fun doClaim(task: PendingClaim, param: String, region: String) {
-        val key = "${task.accountId}:claim"
-        onBusy(key)
-        scope.launch {
-            val r = CheckinOps.planClaim(
-                task.accountId,
-                task.planId,
-                captchaVerifyParam = param,
-                captchaRegion = region,
-            )
-            onBusy(null)
+    /** 领取结果的处理（存量路与 broker 路共用）。 */
+    fun settleClaim(task: PendingClaim, r: CheckinOps.OpResult) {
             // 失败也是 HTTP 200，靠 ok / failure 字段判；
             // already_claimed = 这份套餐已经到手（可能别处领的），与成功等价落定。
             val ok = r.data?.optBoolean("ok") ?: false
@@ -131,8 +147,71 @@ internal fun PlanCard(
                         (label.ifBlank { message }.ifBlank { r.error ?: "未知原因" })
                 )
             }
+    }
+
+    /**
+     * broker 的心跳协程：按内核给的 `pollMs` 轮询领任务。
+     *
+     * 领到任务时把它的 `requestId` 记进会话，并**用任务自带的风控配置**刷新滑块
+     * 弹层（那份与内核登记时用的是同一份，比 `planCaptchaConfig` 更权威）。
+     */
+    suspend fun pollBroker(task: PendingClaim, session: BrokerSession) {
+        var waitMs = 5_000L
+        while (session.live) {
+            val data = ClaimVerificationOps.poll(
+                clientId = session.clientId,
+                ready = true,
+                accountId = task.accountId,
+                provider = ClaimVerificationOps.providerOf(task.accountId),
+            )
+            if (data != null) {
+                data.optLong("pollMs", 5_000L).let { waitMs = it.coerceIn(1_000L, 15_000L) }
+                data.optJSONObject("task")?.let { item ->
+                    session.requestId = item.optString("requestId")
+                    item.optJSONObject("config")?.let { cfg ->
+                        val p = cfg.optString("prefix")
+                        val s = cfg.optString("sceneId")
+                        if (p.isNotBlank() && s.isNotBlank()) {
+                            pending = task to CaptchaCfg(p, cfg.optString("region"), s)
+                        }
+                    }
+                }
+            }
+            delay(waitMs)
         }
     }
+
+    /**
+     * 发领取（**不带**验证码串）—— 内核会在 `prepare` 里挂起等界面回传。
+     *
+     * 返回后无论成败都要把会话收掉（`live = false` 停心跳、`broker = null` 让
+     * 后续的滑块结果回落到存量路）：broker 这条路只在「领取还挂着的这段时间」
+     * 有意义。
+     */
+    suspend fun claimViaBroker(task: PendingClaim, session: BrokerSession) {
+        val r = CheckinOps.planClaim(task.accountId, task.planId)
+        session.live = false
+        broker = null
+        onBusy(null)
+        settleClaim(task, r)
+    }
+
+    /** 真正发领取请求。`param` / `region` 来自滑块；空串 = 上游此刻不要验证码。 */
+    fun doClaim(task: PendingClaim, param: String, region: String) {
+        val key = "${task.accountId}:claim"
+        onBusy(key)
+        scope.launch {
+            val r = CheckinOps.planClaim(
+                task.accountId,
+                task.planId,
+                captchaVerifyParam = param,
+                captchaRegion = region,
+            )
+            onBusy(null)
+            settleClaim(task, r)
+        }
+    }
+
 
     /** 领取前置：取风控配置，决定直接领还是先弹滑块。 */
     fun prepareClaim(acc: CheckinCenter.PlanAccount, planId: String) {
@@ -154,13 +233,24 @@ internal fun PlanCard(
             val region = data?.optString("region").orEmpty()
             val sceneId = data?.optString("sceneId").orEmpty()
             if (enabled && prefix.isNotBlank() && sceneId.isNotBlank()) {
+                // ── 走 broker：领取请求挂起，界面领任务跑滑块再回传 ──────
+                // 顺序有讲究：**先起心跳把界面登记成 ready，再发领取** ——
+                // 内核 `prepare` 登记任务时要找得到一个 ready 且范围对得上的界面，
+                // 反过来发会稳定拿到 428（没有可用的验证界面）。
+                val session = BrokerSession()
+                broker = session
                 pending = task to CaptchaCfg(prefix, region, sceneId)
+                onBusy("${task.accountId}:claim")
+                scope.launch { pollBroker(task, session) }
+                scope.launch { claimViaBroker(task, session) }
             } else {
                 // 上游说不用码，或配置不全（弹也弹不出来）：直接空码领取
                 doClaim(task, "", "")
             }
         }
     }
+
+
 
     /** 今天领过几份：本地台账 `claimPlans` 按北京时间日界逐份比对。 */
     fun claimedToday(acc: CheckinCenter.PlanAccount): Int {
@@ -256,16 +346,53 @@ internal fun PlanCard(
         )
     }
 
-    // 滑块弹层：解出不透明验证串后带着它领取；取消则清掉待办。
+    // 滑块弹层：解出不透明验证串后交给 broker 回传（会话已结束则回落到存量路
+    // 「带着 param 再发一次领取」）；取消则如实回 cancelled。
     pending?.let { (task, cfg) ->
         ZcodeCaptchaSheet(
             prefix = cfg.prefix,
             region = cfg.region,
             sceneId = cfg.sceneId,
-            onDismiss = { pending = null },
+            onDismiss = {
+                pending = null
+                val session = broker
+                val requestId = session?.requestId
+                if (session != null && requestId != null) {
+                    broker = null
+                    session.live = false
+                    scope.launch {
+                        ClaimVerificationOps.complete(
+                            requestId = requestId,
+                            clientId = session.clientId,
+                            accountId = task.accountId,
+                            planId = task.planId,
+                            provider = ClaimVerificationOps.providerOf(task.accountId),
+                            status = "cancelled",
+                        )
+                    }
+                }
+            },
             onParam = { param ->
                 pending = null
-                doClaim(task, param, cfg.region)
+                val session = broker
+                val requestId = session?.requestId
+                if (session != null && requestId != null) {
+                    // broker 还活着：回传给正在等它的那次领取（不再自己发领取）
+                    scope.launch {
+                        ClaimVerificationOps.complete(
+                            requestId = requestId,
+                            clientId = session.clientId,
+                            accountId = task.accountId,
+                            planId = task.planId,
+                            provider = ClaimVerificationOps.providerOf(task.accountId),
+                            status = "verified",
+                            param = param,
+                        )
+                    }
+                } else {
+                    // 会话已结束（内核 428 / 领取已返回）：回落到存量路
+                    doClaim(task, param, cfg.region)
+                }
             },
         )
     }

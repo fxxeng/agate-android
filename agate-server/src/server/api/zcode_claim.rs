@@ -51,11 +51,14 @@
 //! ── 硬约束 ──────────────────────────────────────────────────
 //! release 是 `panic=abort`：本文件零 unwrap/expect/panic。
 
+use std::time::Duration;
+
 use axum::body::Bytes;
 use serde_json::{json, Value};
 
 use crate::server::core::providers::zcode::activation;
 use crate::server::core::providers::zcode::claim::{self, ClaimFailure, ClaimOutcome};
+use crate::server::core::providers::zcode::claim_verification;
 use crate::server::core::providers::zcode::site;
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::errors::management_error;
@@ -383,12 +386,15 @@ pub async fn claim_plan(
     // 这个字段，所以无论是否点名都探测一次：一来兜底挑优先级最高的套餐，二来
     // 拿到该套餐来源的活动 id。探测失败不阻断点名领取（领取本身才是资格判据）。
     let mut campaign_ids: Vec<String> = Vec::new();
+    // 套餐展示名（broker 挂起时任务里要给界面看；点名却探测不到时退化成 id）
+    let mut plan_name = String::new();
     let plan_id = if requested_plan_id.is_empty() {
         // 没点名就探测一次，取优先级最高的那个
         match claim::discover(&target.jwt, target.device_mid.as_deref(), proxy.as_ref()).await {
             Ok(discovery) => match claim::pick_target(&discovery.plans, "") {
                 Some(plan) => {
                     campaign_ids = plan.marketing_campaign_ids.clone();
+                    plan_name = plan.name.clone();
                     plan.plan_id.clone()
                 }
                 None => {
@@ -417,9 +423,43 @@ pub async fn claim_plan(
                 .find(|plan| plan.plan_id == requested_plan_id)
             {
                 campaign_ids = plan.marketing_campaign_ids.clone();
+                plan_name = plan.name.clone();
             }
         }
         requested_plan_id
+    };
+
+    // ── 不带验证码串 → 走 broker：挂起等界面把验证结果交回来 ────────
+    // 带 `captchaVerifyParam` 的存量路**逐字不变**（前端先过码、再发领取）。
+    // 不带时改走 broker：领取请求挂起，界面按 `pollMs` 心跳领走任务、在页面里跑
+    // 官方 SDK、把结果交回来，领取才继续 —— 验证结果因此**只交给正在等它的那
+    // 一次领取**（存量路里前端手里那枚 param 可以被拿去领别的套餐，而阿里云
+    // proof 是一次一用的）。
+    //
+    // `Ok(None)` = 上游此刻不要验证码，照旧空着发（`claim::claim` 只在有值时
+    // 加头）。`Err`（428：没可用界面 / 预算不足 / 超时）如实透出，客户端据此
+    // 回落到存量路（先过码再提交）—— 两条并存。
+    let (captcha_verify_param, captcha_region) = if !captcha_verify_param.is_empty() {
+        (captcha_verify_param, captcha_region)
+    } else {
+        let name = if plan_name.is_empty() {
+            plan_id.clone()
+        } else {
+            plan_name
+        };
+        match claim_verification::prepare(
+            account_id,
+            &plan_id,
+            &name,
+            proxy.as_ref(),
+            Duration::from_secs(45),
+        )
+        .await
+        {
+            Ok(Some(verification)) => (verification.param, Some(verification.region)),
+            Ok(None) => (String::new(), None),
+            Err(error) => return management_error(error.status_code, error.message),
+        }
     };
 
     let outcome = claim::claim(

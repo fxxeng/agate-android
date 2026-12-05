@@ -41,7 +41,7 @@ use tokio::sync::oneshot;
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::errors::GatewayError;
 
-use super::claim::{self, CaptchaConfig, ClaimablePlan};
+use super::claim::{self, CaptchaConfig};
 use super::site;
 
 /// 界面心跳的存活时间（上游 `CLIENT_TTL`）
@@ -139,9 +139,14 @@ impl Drop for RequestGuard {
 /// `budget` 是这次等待的上限：给界面留出「轮询发现任务 → 跑 SDK → 回传」的
 /// 时间，因此调用方不该给一个比界面轮询间隔还短的预算（上游为此设了 5 秒下限，
 /// 低于它就直接回 428）。
+///
+/// `plan_id` / `plan_name` 而不是 `&ClaimablePlan`：调用方（`api::zcode_claim`）
+/// 在「点名领取但探测失败」时手里只有 plan_id，伪造一个完整套餐对象只为传两个
+/// 字符串不划算 —— broker 只用这两样（任务里给界面看的标识与展示名）。
 pub async fn prepare(
     account: &str,
-    plan: &ClaimablePlan,
+    plan_id: &str,
+    plan_name: &str,
     proxy: Option<&ResolvedProxy>,
     budget: Duration,
 ) -> Result<Option<Verification>, GatewayError> {
@@ -160,7 +165,7 @@ pub async fn prepare(
             "本轮剩余时间不足以完成验证，请在套餐明细中重新领取",
         ));
     }
-    request(account, plan, config, budget)
+    request(account, plan_id, plan_name, config, budget)
         .await
         .map(Some)
         .map_err(|message| GatewayError::with_status(428, message))
@@ -169,7 +174,8 @@ pub async fn prepare(
 /// 登记一条任务并等它的结果。
 async fn request(
     account: &str,
-    plan: &ClaimablePlan,
+    plan_id: &str,
+    plan_name: &str,
     config: CaptchaConfig,
     budget: Duration,
 ) -> Result<Verification, String> {
@@ -198,8 +204,8 @@ async fn request(
             Request {
                 provider: site::PROVIDER_ID,
                 account: account.to_string(),
-                plan_id: plan.plan_id.clone(),
-                plan_name: plan.name.clone(),
+                plan_id: plan_id.to_string(),
+                plan_name: plan_name.to_string(),
                 config,
                 expires_at: crate::server::logging::now_ms()
                     + i64::try_from(budget.as_millis())
