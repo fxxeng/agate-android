@@ -28,6 +28,8 @@
 //!   storage_api.rs GET /api/storage（统一库的位置、大小与各表条数，只读）
 //!   zcode_captcha.rs GET/POST /api/zcode/captcha（活动套餐通道的人机验证令牌池：
 //!                 界面静默铸造后推入，转发层按请求取用）
+//!   zcode_claim_verification.rs GET/POST /api/zcode/claim-verification*（领取验证
+//!                 broker 的界面侧：心跳领任务 / 回传结果 / 能力声明）
 //!   upgrade_api.rs GET /api/upgrade、POST /api/upgrade/run（旧数据 → SQLite 库）
 //!
 //! 管理 API 已全部就位（切片 1-6）。stats_api 是统计报表任务新增的唯一模块
@@ -164,3 +166,9 @@ pub mod zcode_captcha;
 // 令牌池的**补货节奏**设置（目标 / 轮询间隔 / 单轮上限），见该文件模块头
 pub mod zcode_captcha_pool;
 pub mod zcode_claim;
+// 领取接口的**国际版**那一份（两家 provider 模块分叉后，`Discovery` /
+// `ClaimOutcome` / `CaptchaConfig` 是两套类型，api 层因此也各一份；
+// 入口仍是同一个 URL 后缀，由 `api::accounts` 按账号的 provider 分派）。
+pub mod zcode_claim_intl;
+// 领取验证 broker 的界面侧（心跳领任务 / 回传结果 / 能力声明），见该文件模块头
+pub mod zcode_claim_verification;

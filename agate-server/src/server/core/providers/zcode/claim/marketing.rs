@@ -13,8 +13,9 @@
 //! 不下载、不执行任何营销素材 —— 那既用不上，又扩大攻击面。
 //!
 //! ── 版本口径 ────────────────────────────────────────────────
-//! 用父模块的 `activity_app_version()`（默认 3.18.0）：营销链路实测
-//! 3.16.3 返回 0 条、3.17.1+ 才有交付。推理的 3.16.2 只服务 anthropic 端点。
+//! 用父模块的 `app_version()`（与推理、领取**同一个**版本号）。旧版这里用的是
+//! 单独的「活动版本」3.18.0（实测 3.16.3 返回 0 条、3.17.1+ 才有交付），
+//! 上游 3.6.2 已把两路统一，因此不再分叉 —— 见父模块 [`DEFAULT_APP_VERSION`]。
 //!
 //! ── 硬约束 ──────────────────────────────────────────────────
 //! release 是 `panic=abort`：本文件零 unwrap/expect/panic。
@@ -27,11 +28,11 @@ use crate::server::core::auth_http::send_raw;
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::errors::GatewayError;
 
-// marketing 是 claim 的子模块：claim 自身的符号用 `super::`，而 region 是 claim
+// marketing 是 claim 的子模块：claim 自身的符号用 `super::`，而 site 是 claim
 // 的父模块 zcode 下的兄弟模块，要走 `super::super::`（与 plan.rs 的测试模块同范式）。
-use super::super::region::Region;
+use super::super::site;
 use super::{
-    activity_app_version, error_message, parse_plan, platform, ClaimablePlan, REQUEST_TIMEOUT_MS,
+    app_version, error_message, parse_plan, platform, ClaimablePlan, REQUEST_TIMEOUT_MS,
 };
 
 const QUERY_PATH: &str = "/api/v1/marketing/touch";
@@ -44,12 +45,12 @@ const MAX_DELIVERIES: usize = 32;
 
 /// 营销接口共用的头（与上游 `headers` 逐条对齐）。
 ///
-/// `X-Client-Language: zh-CN` 是营销接口要求的固定值；版本号用活动口径。
+/// `X-Client-Language: zh-CN` 是营销接口要求的固定值；版本号与推理、领取同源。
 /// jwt 为空时发匿名请求（允许匿名发现活动），设备标识只在有值时带。
 fn headers(jwt: &str, device_mid: Option<&str>) -> Vec<(String, String)> {
     let mut headers = vec![
         ("X-Client-Language".to_string(), "zh-CN".to_string()),
-        ("X-ZCode-App-Version".to_string(), activity_app_version()),
+        ("X-ZCode-App-Version".to_string(), app_version()),
         ("X-Platform".to_string(), platform().to_string()),
     ];
     if !jwt.trim().is_empty() {
@@ -81,15 +82,14 @@ fn integer(value: &Value) -> Option<i64> {
 
 /// 查询营销活动里可领取的套餐。
 ///
-/// `404` = 这一区没部署营销接口，按「没有套餐」处理（与 billing 的
+/// `404` = 上游没部署营销接口，按「没有套餐」处理（与 billing 的
 /// `NotDeployed` 同义，但营销这一路用空列表表达即可 —— 调用方只看合并结果）。
 pub(super) async fn query(
-    region: Region,
     jwt: &str,
     device_mid: Option<&str>,
     proxy: Option<&ResolvedProxy>,
 ) -> Result<Vec<ClaimablePlan>, GatewayError> {
-    let url = format!("{}{QUERY_PATH}?seq=0", region.zcode_origin());
+    let url = format!("{}{QUERY_PATH}?seq=0", site::ZCODE_ORIGIN);
     let response = send_raw(
         "GET",
         &url,
@@ -256,13 +256,12 @@ fn collect_metadata(
 /// 也不自动重发、更不以 cancel 代替失败（上游同款口径 —— 重复回执可能重复计数）。
 /// 因此返回 `Result<(), String>` 而不是 `GatewayError`：它是附加动作，不是主流程。
 pub(super) async fn confirm(
-    region: Region,
     jwt: &str,
     device_mid: Option<&str>,
     proxy: Option<&ResolvedProxy>,
     campaign_id: &str,
 ) -> Result<(), String> {
-    let url = format!("{}{REPORT_PATH}", region.zcode_origin());
+    let url = format!("{}{REPORT_PATH}", site::ZCODE_ORIGIN);
     let body = json!({ "campaign_id": campaign_id, "action_type": "confirm" });
     let response = send_raw(
         "POST",

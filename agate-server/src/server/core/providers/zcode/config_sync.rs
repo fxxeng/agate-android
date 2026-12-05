@@ -48,7 +48,7 @@ use crate::server::core::account_store::AccountStore;
 use crate::server::core::proxies;
 use crate::server::logging;
 
-use super::{captcha, claim, endpoint_mapping, plan_of, region::Region, PLAN_START};
+use super::{captcha, claim, endpoint_mapping, plan_of, site, PLAN_START};
 
 /// 同步间隔（毫秒）。
 ///
@@ -112,13 +112,13 @@ async fn sync_once(store: &AccountStore) {
 
 /// 第一份：风控配置（captcha 段，见模块头）。
 async fn sync_captcha_config(store: &AccountStore) {
-    let Some((region, account_id)) = start_plan_account(store) else {
+    let Some(account_id) = start_plan_account(store) else {
         return;
     };
     let proxy = store
         .get_session_by_id(&account_id)
         .and_then(|entry| proxies::session_proxy(&entry.session));
-    match claim::captcha_config(region, proxy.as_ref()).await {
+    match claim::captcha_config(proxy.as_ref()).await {
         // 上游给了 captcha 段：结论就是 `!skip_model_request`
         Ok(Some(config)) => {
             captcha::note_synced();
@@ -140,44 +140,43 @@ async fn sync_captcha_config(store: &AccountStore) {
 
 /// 第二份：端点映射（`agent/configs` 的 `proxyEndpoint.mapping`，fail-open）。
 ///
-/// 两地各拉一份（mapping 按地区各存一份，且上游对两地下发的表可能不同，
-/// 参考实现的 `ultra[-zai]` 命名就是两地各一条的痕迹）。代表账号取该地区
-/// **启用且带编码套餐 API Key** 的第一个：key 挂到 `x-api-key`（参考实现口径），
-/// 没有 key 的账号不当代表 —— 匿名请求拿不拿得到表没有证据，不为它多一次
-/// 试探；没有代表 = 这一刻没有读者，直接跳过。
+/// 代表账号取本家**启用且带编码套餐 API Key** 的第一个：key 挂到 `x-api-key`
+/// （参考实现口径），没有 key 的账号不当代表 —— 匿名请求拿不拿得到表没有证据，
+/// 不为它多一次试探；没有代表 = 这一刻没有读者，直接跳过。
+///
+/// 分叉前这里是「两地各拉一份」（参考实现的 `ultra[-zai]` 命名就是两地各一条的
+/// 痕迹）；现在两家各有一份模块，国际版的映射在 `zcode_intl::config_sync`。
 async fn sync_endpoint_mapping(store: &AccountStore) {
-    for region in Region::ALL {
-        if endpoint_mapping::disabled(region) {
-            endpoint_mapping::clear(region);
-            continue;
-        }
-        let Some((account_id, credential)) = mapping_account(store, region) else {
-            continue;
-        };
-        let proxy = store
-            .get_session_by_id(&account_id)
-            .and_then(|entry| proxies::session_proxy(&entry.session));
-        match endpoint_mapping::refresh(region, Some(&credential), proxy.as_ref()).await {
-            Ok((count, changed)) => {
-                if changed {
-                    logging::log(
-                        "[ZCode]",
-                        &format!(
-                            "{} 的推理端点映射已更新（{count} 条，来源 GET /api/v1/agent/configs）",
-                            region.label()
-                        ),
-                    );
-                }
+    if endpoint_mapping::disabled() {
+        endpoint_mapping::clear();
+        return;
+    }
+    let Some((account_id, credential)) = mapping_account(store) else {
+        return;
+    };
+    let proxy = store
+        .get_session_by_id(&account_id)
+        .and_then(|entry| proxies::session_proxy(&entry.session));
+    match endpoint_mapping::refresh(Some(&credential), proxy.as_ref()).await {
+        Ok((count, changed)) => {
+            if changed {
+                logging::log(
+                    "[ZCode]",
+                    &format!(
+                        "{} 的推理端点映射已更新（{count} 条，来源 GET /api/v1/agent/configs）",
+                        site::LABEL
+                    ),
+                );
             }
-            Err(error) => logging::verbose(
-                "[ZCode]",
-                &format!(
-                    "同步 {} 的端点映射失败（保持现值）: {}",
-                    region.label(),
-                    error.message
-                ),
-            ),
         }
+        Err(error) => logging::verbose(
+            "[ZCode]",
+            &format!(
+                "同步 {} 的端点映射失败（保持现值）: {}",
+                site::LABEL,
+                error.message
+            ),
+        ),
     }
 }
 
@@ -186,7 +185,7 @@ async fn sync_endpoint_mapping(store: &AccountStore) {
 ///
 /// 通道不限 —— 映射对两条通道的推理 URL 都可能生效；判「启用」的口径与
 /// [`pick_start_plan_account`] 相同（`enabled == Some(false)` 才算禁用）。
-fn mapping_account(store: &AccountStore, region: Region) -> Option<(String, String)> {
+fn mapping_account(store: &AccountStore) -> Option<(String, String)> {
     let accounts = store.list_accounts();
     let items: &[Value] = accounts.get("accounts").and_then(Value::as_array)?;
     for account in items {
@@ -194,7 +193,7 @@ fn mapping_account(store: &AccountStore, region: Region) -> Option<(String, Stri
             .get("provider")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if Region::from_provider_id(provider) != Some(region) {
+        if provider != site::PROVIDER_ID {
             continue;
         }
         if account.get("enabled").and_then(Value::as_bool) == Some(false) {
@@ -227,8 +226,8 @@ fn mapping_account(store: &AccountStore, region: Region) -> Option<(String, Stri
     None
 }
 
-/// 有没有「启用 + 走活动套餐」的账号，有的话取第一个（连同它的地区与 id）。
-fn start_plan_account(store: &AccountStore) -> Option<(Region, String)> {
+/// 有没有本家「启用 + 走活动套餐」的账号，有的话取第一个的 id。
+fn start_plan_account(store: &AccountStore) -> Option<String> {
     let accounts = store.list_accounts();
     let items: &[Value] = accounts.get("accounts").and_then(Value::as_array)?;
     pick_start_plan_account(items)
@@ -237,19 +236,19 @@ fn start_plan_account(store: &AccountStore) -> Option<(Region, String)> {
 /// 筛选本体（纯函数：喂一份账号快照就能验，见测试模块）。
 ///
 /// 三条判据缺一不可：
-///   · provider id 认得出是 ZCode 系（国内 / 国际两个 id 都算）；
+///   · provider id 是本家（`zcode`；国际版那条在 `zcode_intl::config_sync`）；
 ///   · **禁用账号不算** —— 那条通道此刻没有流量，问了也没人读；
 ///     判据是 `enabled == Some(false)`，缺键按启用处理（与选路侧同一口径）；
 ///   · 通道取值是活动套餐（编码套餐那条压根不要令牌，问了也没有读者）。
-fn pick_start_plan_account(items: &[Value]) -> Option<(Region, String)> {
+fn pick_start_plan_account(items: &[Value]) -> Option<String> {
     for account in items {
         let provider = account
             .get("provider")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let Some(region) = Region::from_provider_id(provider) else {
+        if provider != site::PROVIDER_ID {
             continue;
-        };
+        }
         if account.get("enabled").and_then(Value::as_bool) == Some(false) {
             continue;
         }
@@ -264,7 +263,7 @@ fn pick_start_plan_account(items: &[Value]) -> Option<(Region, String)> {
         if id.is_empty() {
             continue;
         }
-        return Some((region, id.to_string()));
+        return Some(id.to_string());
     }
     None
 }
@@ -291,11 +290,13 @@ mod sync_rules {
         let other_home = json!({"id": "trae-1", "provider": "trae", "enabled": true});
         let no_id = json!({"provider": "zcode", "enabled": true, "zcodePlan": PLAN_START});
 
-        // 国际版也在这一条链上（它是另一个 provider id，不是同一个家的别名）
+        // 分叉后本模块只认 `zcode`：国际版账号归 `zcode_intl::config_sync`，
+        // 在这里必须被挡掉（否则两家的同步循环会各自拿对方的账号去问同一份配置，
+        // 而那份配置与账号无关 —— 换着问只是多打几次同一个 GET）。
         assert_eq!(
-            Some((Region::Intl, "zcode-intl-user-2".to_string())),
+            None,
             pick_start_plan_account(&[coding.clone(), intl.clone()]),
-            "走活动套餐的那个账号被挑出来，编码套餐的不算"
+            "国际版账号不是本模块的候选"
         );
         assert_eq!(
             None,
@@ -304,7 +305,7 @@ mod sync_rules {
         );
         // 缺 `enabled` 键按启用处理（与选路侧同一口径：只有 `Some(false)` 才是禁用）
         assert_eq!(
-            Some((Region::Cn, "zcode-user-7".to_string())),
+            Some("zcode-user-7".to_string()),
             pick_start_plan_account(&[json!({"id": "zcode-user-7", "provider": "zcode",
                                              "zcodePlan": PLAN_START})]),
             "老记录里没有 enabled 键，不该把这一家当成没人用"
@@ -312,11 +313,11 @@ mod sync_rules {
         // 多个候选时取**第一个**：每轮只问一个账号，别跳着换着问
         // （那份配置与账号无关，换着问只是多打几次同一个 GET）
         assert_eq!(
-            Some((Region::Cn, "zcode-user-3".to_string())),
+            Some("zcode-user-3".to_string()),
             pick_start_plan_account(&[
                 json!({"id": "zcode-user-3", "provider": "zcode",
                        "enabled": true, "zcodePlan": PLAN_START}),
-                json!({"id": "zcode-user-4", "provider": "zcode-intl",
+                json!({"id": "zcode-user-4", "provider": "zcode",
                        "enabled": true, "zcodePlan": PLAN_START}),
             ]),
         );

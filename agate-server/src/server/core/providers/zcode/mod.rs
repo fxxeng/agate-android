@@ -44,8 +44,9 @@
 //! 按自然日显示「今日已领」，见 `core::account_store::StoredAccount::claim_at`。
 //!
 //! ── 子模块与当前进度 ────────────────────────────────────────
-//!   region.rs       地区（域名 / 身份 / 环境变量 / 账号 id 前缀）—— 已完成
-//!   models.rs       模型清单（静态表，两地共用）—— 已完成
+//!   site.rs         站点身份（provider id / kind / 四个平面基址 / 环境变量前缀 /
+//!                   账号 id 前缀）—— 已完成
+//!   models.rs       模型清单（静态表）—— 已完成
 //!   claim.rs        限时套餐领取（双链路探测 / 领取 / 失败分类 / 调度语义）—— 已完成
 //!   claim/marketing.rs  营销活动发现（marketing/touch）与领取回执（touch/action）—— 已完成
 //!   activation.rs   激活事件上报（app_launch / app_daily_active；领取资格的前置动作）—— 已完成
@@ -55,10 +56,27 @@
 //!   plan.rs         活动套餐通道（系统提示词块 + Anthropic 协议 + JWT 鉴权）—— 已完成
 //!   endpoint_mapping.rs  推理端点映射（`agent/configs` 的 proxyEndpoint.mapping，fail-open）—— 已完成
 //!   reasoning.rs    GLM-5.3 家族的思考等级契约（等级 ↔ 预算、预算与 max_tokens 配对）—— 已完成
-//!   adapter.rs      `ProviderAdapter` 实现（按账号的两条通道 + 余额接线）—— 已完成
+//!   adapter.rs      `ProviderAdapter` 实现（两条通道 + 余额接线）—— 已完成
 //!   credentials.rs  凭证（访问令牌 + 套餐 JWT + 设备标识）—— 已完成
 //!   oauth.rs        CLI 轮询登录（init / poll / 授权地址中转页）—— 已完成
 //!   coding_key.rs   编码套餐凭证换取（OAuth 令牌 → 能用于推理的 API Key）—— 已完成
+//!   catalog.rs      远程官方模型目录（CDN 白名单 + 按 providerId 取通道 + 套餐池按账单收窄）—— 已完成
+//!   errors.rs       上游 3.6.2 错误码表 + `reset_at` 解析 + 版本被拒识别 —— 已完成
+//!   claim_verification.rs  领取专用的**一次性验证 broker**（界面心跳领任务 / 回传）—— 已完成
+//!
+//! ── 为什么国内版与国际版是**两个 provider 模块** ─────────────
+//! 2026-12 起 `zcode/`（国内）与 `zcode_intl/`（国际）各自是一整套，不再共用
+//! 一份带 `Region` 分支的代码。依据是上游 3.6.2 的 `wasm/zcode` 与
+//! `wasm/zcode-intl` —— 那 28 个 `.rs` 文件去格式化后**语义零相同**
+//! （`quota.rs` 只有国内有、`i18n.rs` 只有国际有；`models.rs` 改动 489 行、
+//! `errors.rs` 改动 151 行），两地不是「同一套协议 + 两张常量表」，而是真分叉。
+//! 最要紧的一处是错误码表：国际版**没有** 1309/1311/1313/1314/1315 套餐权限档、
+//! **没有** 1000~1004 凭证码、**没有** 1301 内容码，而 3008/3009 与 1302 在国内
+//! 是 `fatal`（并发繁忙，不是额度）、在国际是 `quota_limited`（进 429 顺延池）——
+//! 共用一份码表会直接改掉国际版的换号行为。
+//!
+//! 代价是本仓唯一的双目录 pair（`autoclaw` / `qoder` / `modelscope` /
+//! `monkeycode` / `workbuddy` 五对国内/国际都是「一目录 + `region.rs`」）。
 //!
 //! 登录链已接进 `core/login/zcode.rs`（`start_zcode_login` / `run_zcode_login`，
 //! 与 Qoder 那支同构：启动任务 → 轮询 → 落账号），界面上「添加账号」的两个
@@ -96,17 +114,20 @@ pub mod activation;
 pub mod adapter;
 pub mod balance;
 pub mod captcha;
+pub mod catalog;
 pub mod claim;
+pub mod claim_verification;
 pub mod coding_key;
 pub mod config_sync;
 pub mod credentials;
 pub mod endpoint_mapping;
+pub mod errors;
 pub mod models;
 pub mod monitor;
 pub mod oauth;
 pub mod plan;
 pub mod reasoning;
-pub mod region;
+pub mod site;
 
 /// 账号记录上的「用哪条通道」字段名（`accounts.json` 的键；界面读同一个名字）。
 ///

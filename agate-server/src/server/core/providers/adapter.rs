@@ -1175,10 +1175,11 @@ pub fn adapter_for(kind: ProviderKind) -> &'static dyn ProviderAdapter {
         // 参数化，见 `accio::endpoints::Region` 与 `accio::mod` 的模块头）
         ProviderKind::Accio => &super::accio::ACCIO_ADAPTER,
         ProviderKind::AccioCn => &super::accio::ACCIO_CN_ADAPTER,
-        // ZCode 的两个地区是两个 provider、两个实例（同一份实现按地区参数化，
-        // 见 `zcode::adapter` 与 `zcode::region` 的模块头）
+        // ZCode 的两个地区是两个 provider、**两套独立模块**（2026-12 分叉：
+        // 上游两地的 28 个 `.rs` 语义零相同，错误码表 / 凭证换取 / 模型目录
+        // 都刻意不同，见 `zcode/mod.rs` 与 `zcode_intl/mod.rs` 的模块头）
         ProviderKind::Zcode => &super::zcode::adapter::ZCODE_ADAPTER,
-        ProviderKind::ZcodeIntl => &super::zcode::adapter::ZCODE_INTL_ADAPTER,
+        ProviderKind::ZcodeIntl => &super::zcode_intl::adapter::ZCODE_ADAPTER,
         ProviderKind::Trae => &super::trae::adapter::TRAE_ADAPTER,
         // Loomy（讯飞）：无状态 OpenAI 兼容转发（token + Bearer 双头鉴权），
         // 账号管理走手机号验证码登录（见 `loomy/mod.rs` 的模块头）

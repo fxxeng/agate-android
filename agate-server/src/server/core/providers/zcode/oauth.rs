@@ -52,7 +52,7 @@ use crate::server::errors::GatewayError;
 
 use super::claim::{app_version, urlencode};
 use super::credentials::{new_device_mid, ZcodeCredentials};
-use super::region::Region;
+use super::site;
 
 /// 单次请求超时（与领取链路同一口径；登录请求更不该挂住）
 const REQUEST_TIMEOUT_MS: u64 = 15_000;
@@ -66,8 +66,6 @@ const DEFAULT_POLL_INTERVAL_SEC: i64 = 3;
 /// 直到拿到凭证或超时。`expires_at` 是**上游给的**截止时间（unix 秒），
 /// 比本地超时更权威 —— 到点后上游会直接作废这个 flow，继续轮询只是白跑。
 pub struct CliLogin {
-    /// 本流程属于哪个地区（决定 `provider` 取值与结果解析分支）
-    region: Region,
     /// 上游流程 id（轮询路径的一部分）
     flow_id: String,
     /// 交给用户打开的授权地址（**已补好中转页参数**）
@@ -87,14 +85,14 @@ impl CliLogin {
     ///
     /// 登录时机还没有任何账号上下文，因此**直连**（与其余各家的登录链路
     /// 同一取舍：账号级代理是给转发长请求准备的出口）。
-    pub async fn start(region: Region) -> Result<Self, GatewayError> {
+    pub async fn start() -> Result<Self, GatewayError> {
         let poll_token = random_hex_32();
-        let url = format!("{}/api/v1/oauth/cli/init", region.zcode_origin());
+        let url = format!("{}/api/v1/oauth/cli/init", site::ZCODE_ORIGIN);
         let headers: Vec<(String, String)> = vec![
             ("authorization".to_string(), format!("Bearer {poll_token}")),
             ("content-type".to_string(), "application/json".to_string()),
         ];
-        let body = json!({ "provider": region.upstream_provider() });
+        let body = json!({ "provider": site::UPSTREAM_PROVIDER });
         let response = send_raw(
             "POST",
             &url,
@@ -135,8 +133,7 @@ impl CliLogin {
             .unwrap_or(DEFAULT_POLL_INTERVAL_SEC);
 
         Ok(Self {
-            region,
-            auth_url: apply_interstitial(region, &authorize_url),
+            auth_url: apply_interstitial(&authorize_url),
             flow_id,
             expires_at,
             poll_interval_sec,
@@ -156,11 +153,6 @@ impl CliLogin {
     /// 见 `core::login::LoginTasks::register`）。
     pub fn state(&self) -> &str {
         &self.flow_id
-    }
-
-    /// 本流程的地区（日志与前端回显用）
-    pub fn region(&self) -> Region {
-        self.region
     }
 
     /// 轮询间隔
@@ -183,7 +175,7 @@ impl CliLogin {
     pub async fn poll(&self) -> Result<Option<ZcodeCredentials>, GatewayError> {
         let url = format!(
             "{}/api/v1/oauth/cli/poll/{}",
-            self.region.zcode_origin(),
+            site::ZCODE_ORIGIN,
             self.flow_id
         );
         let headers: Vec<(String, String)> = vec![(
@@ -247,7 +239,7 @@ impl CliLogin {
     ///   - `data[provider].access_token` → 推理访问令牌（`zai` 或 `bigmodel`，
     ///     键名是**上游的 provider 名**，不是我们的 id）
     fn parse_ready(&self, data: &Value) -> Result<ZcodeCredentials, GatewayError> {
-        let key = self.region.upstream_provider();
+        let key = site::UPSTREAM_PROVIDER;
         let access_token = data
             .get(key)
             .and_then(|value| value.get("access_token"))
@@ -272,7 +264,6 @@ impl CliLogin {
             .unwrap_or("")
             .to_string();
         Ok(ZcodeCredentials {
-            region: self.region,
             access_token,
             jwt,
             user_id,
@@ -301,16 +292,16 @@ impl CliLogin {
 /// 这里用字符串拼接而不是 `url` crate：该 crate 不在依赖里，而这一步只需要
 /// 「切出查询、替换一段、拼回去」——`authorize_url` 由上游给出、结构可控，
 /// 不值得为它引一个依赖。
-fn apply_interstitial(region: Region, authorize_url: &str) -> String {
-    let param = match region {
-        // 国际版（zai）
-        Region::Intl => "redirect_uri",
-        // 国内版（bigmodel）
-        Region::Cn => "redirect",
-    };
+///
+/// ── 国内版用 `redirect`（国际版 `zcode_intl::oauth` 用 `redirect_uri`）──
+/// 上游给的两个地址里本来就各带一个同名参数（国内版
+/// `redirect=…/cli/callback/bigmodel`、国际版
+/// `redirect_uri=…/cli/callback/zai`），所以这一步必然是替换。
+fn apply_interstitial(authorize_url: &str) -> String {
+    let param = "redirect";
     let target = urlencode(&format!(
         "{}/app/oauth/login?redirect=zcode%3A%2F%2Foauth%2Fcallback&app_version={}",
-        region.zcode_origin(),
+        site::ZCODE_ORIGIN,
         app_version()
     ));
     let prefix = format!("{param}=");

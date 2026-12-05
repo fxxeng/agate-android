@@ -102,7 +102,7 @@ use crate::server::core::providers::readiness;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-use super::region::Region;
+use super::site;
 
 /// 活动套餐推理路径（拼在 [`plan_base_url`] 之后）。
 ///
@@ -131,9 +131,9 @@ fn system_data() -> Option<&'static Value> {
 
 /// 官方三段装配里**静态文本**的字符数（设置页只读子行的「约 N 字符」）。
 ///
-/// 只算身份句 + 稳定段 + 动态段两端；不含 Environment 段 —— 它逐请求生成
-/// （工作目录 / 平台 / 模型名），长度随机器变，报一个固定数就是错的。
-/// 资源解析失败时给 0（界面那一行整个不显示，而不是显示一个假数字）。
+/// 只算身份句 + 稳定段 + 动态段里**不随请求变**的那几块；不含 Environment 段
+/// —— 它逐请求生成（工作目录 / 平台 / 模型名），长度随机器变，报一个固定数
+/// 就是错的。资源解析失败时给 0（界面那一行整个不显示，而不是显示一个假数字）。
 pub fn official_prompt_approx_chars() -> usize {
     let Some(data) = system_data() else {
         return 0;
@@ -149,69 +149,10 @@ pub fn official_prompt_approx_chars() -> usize {
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(Value::as_str).map(str::len).sum())
         .unwrap_or(0);
-    let dynamic = data
-        .get("dynamicSections")
-        .map(|value| {
-            ["beforeEnvironment", "afterEnvironment"]
-                .iter()
-                .filter_map(|key| value.get(*key).and_then(Value::as_str))
-                .map(str::len)
-                .sum::<usize>()
-        })
-        .unwrap_or(0);
+    // 动态段里静态的三块（`sessionGuidance` 是条件段，只在客户端带 Skill 工具时
+    // 才出现，因此不算进「约 N 字符」—— 报一个有时有有时没有的数才是错的）
+    let dynamic = text("dynamicBehavior") + text("contextManagement") + text("poweredBy");
     text("cliPrefix") + stable + dynamic
-}
-
-/// 业务码 → 可执行的提示（`None` = 没见过的码，按上游原文透传）。
-///
-/// 由 `ZcodeAdapter::classify_error` 读 —— 分类动作（换账号 / 冷却 / 透传）
-/// 仍由编排层按状态码决定，这里只补一句「为什么」。
-pub(super) fn code_hint(code: i64) -> Option<&'static str> {
-    match code {
-        // 风控门禁：缺验证码令牌或令牌已失效（见 `super::captcha`）
-        3007 => Some(
-            "上游要求人机验证（3007）：验证码令牌缺失或已失效。\
-             令牌由桌面端界面自动铸造，请确认应用界面正在运行（只跑 headless 服务时无法铸造）；\
-             若持续出现，请稍后重试",
-        ),
-        // 身份块缺失/不被接受：官方系统提示词没装配对（或上游改了检查口径）
-        3012 => Some(
-            "上游拒收了请求的身份信息（3012）：请把该账号的「使用套餐」切回编码套餐，\
-             或升级应用后重试",
-        ),
-        // 参数错误：活动套餐通道上最常见的原因是设备标识（见模块头第 5 条）
-        3001 => Some("上游判定参数错误（3001）：请重新登录该账号以刷新设备标识"),
-        _ => None,
-    }
-}
-
-/// 429 文案 → 池子错位的提示（`None` = 不是那种文案，按上游原文透传）。
-///
-/// ── 这条提示回答的是 issue #232 的场景 ─────────────────────
-/// ZCode 的额度在**两个互不相通的池子**里：编码套餐通道（默认）消耗**开放平台**
-/// 的订阅套餐 / 资源包 / 充值余额；而新注册用户的免费体验额度与活动领取的额度
-/// 记在 **ZCode 套餐池**里（`zcode.z.ai` 的 zcode-plan 平面），只有把账号的
-/// 「使用套餐」切到 [`super::PLAN_START`] 才花得到。只有套餐池额度的账号走默认
-/// 通道时，上游回 429「余额不足或无可用资源包，请充值」—— 语义有误导性：
-/// 用户的套餐额度一分未动，只是这条通道够不着它。
-///
-/// 判的是**上游错误原文**（不猜业务码，上游没有为它给独立 code）：
-/// 中文实测句（#232）含「余额不足」「资源包」，英文形态按同义短语认
-/// （`insufficient balance`）。判错的多付代价只是错误信息里多一句提示，
-/// 判漏的代价是用户对着「请充值」摸不着头脑 —— 判据因此放宽。
-pub(super) fn quota_hint(raw: &str) -> Option<&'static str> {
-    let hit = raw.contains("余额不足")
-        || raw.contains("资源包")
-        || raw.to_lowercase().contains("insufficient balance");
-    if !hit {
-        return None;
-    }
-    Some(
-        "这条限额来自开放平台计费平面：编码套餐通道只消耗开放平台的额度\
-         （订阅套餐 / 资源包 / 充值余额），与 ZCode 套餐池互不相通。\
-         若这个账号的额度在套餐池里（新注册的体验额度、活动领取的额度），\
-         请在账号设置里把「使用套餐」切到「套餐池（Start Plan）」",
-    )
 }
 
 /// 构造一次「活动套餐」转发请求（OpenAI Chat 体 → 上游 Anthropic Messages 体）。
@@ -220,7 +161,6 @@ pub(super) fn quota_hint(raw: &str) -> Option<&'static str> {
 /// 见 `AccountStore::session_from_record`）；`body` 是编排层定稿的发送体
 /// （**已**含 `stream:true`，见 `UpstreamService::forward`）。
 pub(super) fn build_request(
-    region: Region,
     session: &Value,
     body: &Value,
     client_headers: &HeaderMap,
@@ -283,12 +223,11 @@ pub(super) fn build_request(
     // （缓存断点整理、metadata 设备标识、头）照旧 —— 那些不是提示词，没有跟着
     // 一起关的理由。关掉后上游认不认由上游当下的口径决定，实测记录见
     // `super::OFFICIAL_PROMPT_NOTE`。
-    let provider_id = region.provider_id();
+    let provider_id = site::PROVIDER_ID;
     let override_blocks = crate::server::config::gateway_prompt_text(provider_id);
     apply_start_plan(
         &mut payload,
         &model,
-        region,
         &device_mid,
         crate::server::config::gateway_prompt_enabled(provider_id),
         override_blocks.as_ref(),
@@ -343,10 +282,7 @@ pub(super) fn build_request(
     Ok(ChatRequestPlan {
         // 端点映射：这条端点也可能被上游的 mapping 表改写（表是服务端控制的），
         // 与编码套餐通道同一份表、同一个 fail-open 语义（见 `endpoint_mapping`）
-        url: super::endpoint_mapping::apply(
-            region,
-            &format!("{}{MESSAGES_PATH}", plan_base_url(region)),
-        ),
+        url: super::endpoint_mapping::apply(&format!("{}{MESSAGES_PATH}", plan_base_url())),
         headers,
         body: payload,
         // 上游说 Anthropic：响应帧要先折成 chat SSE 再下发
@@ -407,13 +343,12 @@ fn client_max_tokens(body: &Value) -> Option<i64> {
         })
 }
 
-/// 活动套餐网关的基址（环境变量可覆盖，理由与 `Region::openai_base_url` 同）。
+/// 活动套餐网关的基址（环境变量可覆盖，理由与 `site::OPENAI_BASE_URL` 同）。
 ///
-/// 默认取 zcode 平面（两地相同，见 `region.rs`）+ `/api/v1/zcode-plan`。
-fn plan_base_url(region: Region) -> String {
-    region
-        .env_override("PLAN_BASE_URL")
-        .unwrap_or_else(|| format!("{}/api/v1/zcode-plan", region.zcode_origin()))
+/// 默认取 zcode 平面（两地相同）+ `/api/v1/zcode-plan`。
+fn plan_base_url() -> String {
+    site::env_override("PLAN_BASE_URL")
+        .unwrap_or_else(|| format!("{}/api/v1/zcode-plan", site::ZCODE_ORIGIN))
 }
 
 /// 官方三段的**模板**：Environment 段里的运行值换成占位符（`{cwd}` 等）。
@@ -421,32 +356,60 @@ fn plan_base_url(region: Region) -> String {
 /// 给设置页的编辑器当默认值用：用户看到的是「官方原文长这样」，改哪一段都行；
 /// 发请求时占位符再由 [`substitute`] 换成真实值。资源解析失败时给 `None`
 /// （界面此时不提供编辑入口，而不是给出一份空文本让用户把官方原文覆盖掉）。
+///
+/// 模板形态不含 `sessionGuidance`（条件段，见 [`dynamic_texts`] 的说明）——
+/// 编辑器里给一份「有时有有时没有」的文本，用户改完存下来就变成恒有了。
 pub fn official_blocks_template() -> Option<GatewayBlocks> {
     let data = system_data()?;
     Some(GatewayBlocks {
         identity: text_of(data, "cliPrefix"),
         stable: stable_joined(data),
         dynamic: [
-            dynamic_before(data),
+            text_of(data, "dynamicBehavior"),
             environment_template(data),
-            dynamic_after(data),
+            text_of(data, "poweredBy"),
+            text_of(data, "contextManagement"),
         ]
         .join("\n\n"),
     })
 }
 
 /// 官方三段的**渲染值**（Environment 段用真实运行值）。
-fn official_texts(data: &Value, model: &str, region: Region) -> GatewayBlocks {
+fn official_texts(data: &Value, model: &str, skill: bool) -> GatewayBlocks {
     GatewayBlocks {
         identity: text_of(data, "cliPrefix"),
         stable: stable_joined(data),
-        dynamic: [
-            dynamic_before(data),
-            environment_section(data, model, region),
-            dynamic_after(data),
-        ]
-        .join("\n\n"),
+        dynamic: dynamic_texts(data, model, skill),
     }
+}
+
+/// 动态段的正文（四块，顺序与上游 3.6.2 逐字相同）。
+///
+/// ```text
+///   dynamicBehavior  →  sessionGuidance（仅当客户端带 Skill 工具）→  Environment
+///   →  poweredBy  →  contextManagement
+/// ```
+///
+/// `sessionGuidance` 是**条件段**：上游只在这个请求的 `tools` 里出现 `Skill`
+/// 工具时才装它（内容是「用户打 `/<skill>` 时怎么调」—— 没有 Skill 工具的客户端
+/// 收到这句话只会困惑）。旧资源结构里它被并进 `beforeEnvironment` 恒有，
+/// 新结构把它摘出来了。
+fn dynamic_texts(data: &Value, model: &str, skill: bool) -> String {
+    [
+        text_of(data, "dynamicBehavior"),
+        if skill {
+            text_of(data, "sessionGuidance")
+        } else {
+            String::new()
+        },
+        environment_section(data, model),
+        text_of(data, "poweredBy"),
+        text_of(data, "contextManagement"),
+    ]
+    .into_iter()
+    .filter(|text| !text.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n")
 }
 
 fn text_of(data: &Value, key: &str) -> String {
@@ -469,27 +432,11 @@ fn stable_joined(data: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn dynamic_before(data: &Value) -> String {
-    data.get("dynamicSections")
-        .and_then(|value| value.get("beforeEnvironment"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
-}
-
-fn dynamic_after(data: &Value) -> String {
-    data.get("dynamicSections")
-        .and_then(|value| value.get("afterEnvironment"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
-}
-
 /// 用户正文里的占位符 → 真实运行值（模板形态与渲染形态**只差这一步**）。
 ///
 /// 取值口径与官方客户端一致（见模块头第 2 条）：`{git}` 用资源里的 `gitNo`
 /// （官方在非仓库目录下发的就是 "no"，理由见 [`environment_section`]）。
-fn template_values(data: &Value, model: &str, region: Region) -> Vec<(&'static str, String)> {
+fn template_values(data: &Value, model: &str) -> Vec<(&'static str, String)> {
     let git = data
         .get("environment")
         .and_then(|value| value.get("gitNo"))
@@ -503,7 +450,7 @@ fn template_values(data: &Value, model: &str, region: Region) -> Vec<(&'static s
         ("{platform}", os_platform().to_string()),
         ("{shell}", shell_name()),
         ("{os_version}", format!("{} {}", os_platform(), os_arch())),
-        ("{provider}", provider_model_id(region).to_string()),
+        ("{provider}", provider_model_id().to_string()),
         ("{model}", model.to_string()),
     ]
 }
@@ -527,7 +474,6 @@ fn substitute(text: &str, values: &[(&'static str, String)]) -> String {
 fn apply_start_plan(
     payload: &mut Value,
     model: &str,
-    region: Region,
     device_mid: &str,
     official_prompt: bool,
     override_blocks: Option<&GatewayBlocks>,
@@ -552,7 +498,12 @@ fn apply_start_plan(
     };
 
     if let Some(data) = data {
-        let texts = merged_texts(data, model, region, override_blocks);
+        // `sessionGuidance` 只在客户端带 Skill 工具时装（见 [`dynamic_texts`]）
+        let skill = object
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "Skill"));
+        let texts = merged_texts(data, model, skill, override_blocks);
         object.insert(
             "system".to_string(),
             Value::Array(system_blocks(&texts, object.get("system"))),
@@ -600,14 +551,14 @@ fn apply_start_plan(
 fn merged_texts(
     data: &Value,
     model: &str,
-    region: Region,
+    skill: bool,
     override_blocks: Option<&GatewayBlocks>,
 ) -> GatewayBlocks {
-    let defaults = official_texts(data, model, region);
+    let defaults = official_texts(data, model, skill);
     let Some(over) = override_blocks else {
         return defaults;
     };
-    let values = template_values(data, model, region);
+    let values = template_values(data, model);
     let pick = |field: &str| {
         let mine = over.get(field);
         if mine.trim().is_empty() {
@@ -699,14 +650,21 @@ fn text_block(text: String, cache_control: Option<Value>) -> Value {
 /// 实现是「模板 + 占位符替换」：模板（[`environment_template`]）就是设置页编辑器
 /// 里显示的那份，两条路径因此共用同一批行与标签 —— 用户改一行、删一行都不会出现
 /// 「界面上一套、实际发出去另一套」。
-fn environment_section(data: &Value, model: &str, region: Region) -> String {
+fn environment_section(data: &Value, model: &str) -> String {
     substitute(
         &environment_template(data),
-        &template_values(data, model, region),
+        &template_values(data, model),
     )
 }
 
 /// Environment 段的模板形态（运行值换成占位符）。
+///
+/// 与旧资源结构的两处差别（都照上游 3.6.2）：
+///   · 末尾多一行 `untrustedNote`（下载的文件与解压的归档是不可信数据那条
+///     安全提示）—— 旧资源里没有这一格；
+///   · **不再**带 `poweredByLine`：新结构把它提到顶层 `poweredBy`，由
+///     [`dynamic_texts`] 装在 Environment 段**之后**（旧版是 Environment 段
+///     的最后一行）。位置变了，别按旧版找。
 fn environment_template(data: &Value) -> String {
     let env = |key: &str| {
         data.get("environment")
@@ -718,18 +676,18 @@ fn environment_template(data: &Value) -> String {
     let lines = vec![
         env("heading"),
         env("invokedLine"),
-        format!("- {}: {{cwd}}", env("cwdLabel")),
+        format!(" - {}: {{cwd}}", env("cwdLabel")),
         // 「是不是 git 仓库」官方给的是真实检测结果；本网关在**用户机器上**
         // 运行，但没有为一行提示词去调 git 的理由 —— 官方桌面端在非仓库目录
-        // 下发的就是 "no"，这是合法且常见的形态
-        format!("- {}: {{git}}", env("gitLabel")),
-        format!("- {}: {{platform}}", env("platformLabel")),
-        format!("- {}: {{shell}}", env("shellLabel")),
+        // 下发的就是 `gitNo`（"no"），这是合法且常见的形态
+        format!(" - {}: {{git}}", env("gitLabel")),
+        format!(" - {}: {{platform}}", env("platformLabel")),
+        format!(" - {}: {{shell}}", env("shellLabel")),
         // 官方是 `{platform} {release} {arch}`。本机读不到内核版本（Rust 标准库
         // 不给，引系统信息 crate 为一行提示词不值得 —— 与身份头里
         // `X-Os-Version` 的取舍同一条），因此只发平台 + 架构
-        format!("- {}: {{os_version}}", env("osVersionLabel")),
-        env("poweredByLine"),
+        format!(" - {}: {{os_version}}", env("osVersionLabel")),
+        format!(" - {}", env("untrustedNote")),
     ];
     lines
         .into_iter()
@@ -738,13 +696,10 @@ fn environment_template(data: &Value) -> String {
         .join("\n")
 }
 
-/// Environment 段里 `{provider}` 的取值（官方注册表 `p2`：zai → `zai-api`、
-/// bigmodel → `bigmodel-api`）。
-fn provider_model_id(region: Region) -> &'static str {
-    match region {
-        Region::Cn => "bigmodel-api",
-        Region::Intl => "zai-api",
-    }
+/// Environment 段里 `{provider}` 的取值（官方注册表 `p2`：bigmodel →
+/// `bigmodel-api`；国际版 `zai-api` 在 `zcode_intl::plan`）。
+fn provider_model_id() -> &'static str {
+    "bigmodel-api"
 }
 
 /// 平台名（官方 `process.platform` 的取值域：win32 / darwin / linux）。
@@ -800,41 +755,33 @@ fn shell_name() -> String {
     }
 }
 
-/// `meta_user` 的 context_prefix（官方 `tct` + `Vre`）：一条 user 消息，
+/// `meta_user` 的 context_prefix（上游 3.6.2 的形态）：一条 user 消息，
 /// 内容是把「今天的日期」裹进 `<system-reminder>` 的一小段文本。
 ///
-/// 日期用**本机时区**的今天（官方取客户端的本地日期；本网关就跑在用户机器上，
-/// 两者同一个口径），不做 UTC 归一 —— 用户在东八区晚上 8 点发请求时，
-/// UTC 口径会给出昨天。
+/// 新资源结构只给 `context.currentDateLine`（`Today's date is {date}.`），
+/// 包裹标签与旧版的 `intro` / `outro` / `currentDateHeading` 都**不再由资源提供**
+/// —— 上游把它们硬编码了。因此这里照上游 `prompt.rs` 的拼法：
+/// `<system-reminder>{currentDateLine}</system-reminder>`，不带旧版那三段。
+///
+/// 日期用**东八区**的今天（上游 wasm 版固定 `FixedOffset::east_opt(8*3600)`，
+/// 与官方客户端面向国内用户的口径一致），不做 UTC 归一 —— 用户在东八区晚上
+/// 8 点发请求时，UTC 口径会给出昨天。
 fn context_prefix_message(data: &Value) -> Value {
-    let text = |key: &str| {
-        data.get("contextPrefix")
-            .and_then(|value| value.get(key))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    };
-    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let section = format!(
-        "{}\n{}",
-        text("currentDateHeading"),
-        text("currentDateLine").replace("{date}", &date)
-    );
-    // 空串那一行是官方装配里的空行（[intro, section, "", outro].join("\n")）
-    let body = [text("intro"), section, String::new(), text("outro")].join("\n");
-    let open = data
-        .get("systemReminder")
-        .and_then(|value| value.get("open"))
+    let line = data
+        .get("context")
+        .and_then(|value| value.get("currentDateLine"))
         .and_then(Value::as_str)
-        .unwrap_or("<system-reminder>");
-    let close = data
-        .get("systemReminder")
-        .and_then(|value| value.get("close"))
-        .and_then(Value::as_str)
-        .unwrap_or("</system-reminder>");
+        .unwrap_or("Today's date is {date}.");
+    let date = chrono::FixedOffset::east_opt(8 * 3600)
+        .map(|zone| chrono::Utc::now().with_timezone(&zone))
+        .map(|now| now.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
     json!({
         "role": "user",
-        "content": [{ "type": "text", "text": format!("{open}{body}{close}") }],
+        "content": [{
+            "type": "text",
+            "text": format!("<system-reminder>{}</system-reminder>", line.replace("{date}", &date)),
+        }],
     })
 }
 
@@ -948,7 +895,6 @@ mod local_precondition {
     use axum::http::HeaderMap;
     use serde_json::json;
 
-    use super::super::region::Region;
     use super::build_request;
     use crate::server::core::providers::readiness;
     use crate::server::core::providers::zcode::captcha;
@@ -990,7 +936,6 @@ mod local_precondition {
         assert_eq!(0, captcha::ready(), "对照组前提：令牌池为空");
 
         let error = build_request(
-            Region::Cn,
             &session_on_start_plan(),
             &chat_body(),
             &HeaderMap::new(),
@@ -1046,7 +991,6 @@ mod local_precondition {
         );
 
         let plan = build_request(
-            Region::Cn,
             &session_on_start_plan(),
             &chat_body(),
             &HeaderMap::new(),
@@ -1087,7 +1031,6 @@ mod token_free_channel {
     use axum::http::HeaderMap;
     use serde_json::json;
 
-    use super::super::region::Region;
     use super::build_request;
     use crate::server::core::providers::readiness;
     use crate::server::core::providers::zcode::captcha;
@@ -1107,7 +1050,6 @@ mod token_free_channel {
         );
 
         let plan = build_request(
-            Region::Cn,
             &json!({"jwt": "package-login-state", "deviceMid": "mid-under-test"}),
             &json!({
                 "model": "glm-5.3-flash",

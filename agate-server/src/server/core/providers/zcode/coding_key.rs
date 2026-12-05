@@ -8,8 +8,8 @@
 //! 参考实现都先做一次换取，拿到的才是编码套餐的 API Key：
 //!
 //! ```text
-//!   z/login（仅国际版）→ 查默认机构/项目 → 找或建名为 zcode-api-key 的密钥
-//!     → 取 secretKey → 拼成 {apiKey}.{secret}
+//!   查默认机构/项目 → 找或建名为 zcode-api-key 的密钥
+//!     → 取 secretKey → 拼成 {apiKey}.{secret}（拿不到 secret 则单段 {apiKey}）
 //! ```
 //!
 //! 参考实现的原文（`src/auth/resolver.ts` 的 `resolveCodingPlanCredential`）
@@ -17,12 +17,12 @@
 //! `requireSecretKey=true`）—— 理由是「宁可登录失败，也不要落一条永远签不了名、
 //! 发出去必 401 的凭证」。本模块沿用同一取舍：换取失败就报错，不落半条账号。
 //!
-//! ── 两地的差别（三处，都在下面按 region 分支）───────────────
+//! ── 国内版与 `zcode_intl::coding_key` 的三处差别 ─────────────
 //!   1. 国际版多一步 `POST {host}/api/auth/z/login`（用 OAuth 令牌换 biz 令牌），
-//!      国内版直接拿 OAuth 令牌当 biz 令牌用；
-//!   2. 业务接口的 `Authorization` 头：国际版是 `Bearer {bizToken}`，
-//!      国内版是**裸令牌**（参考实现逐字如此，实测两者都被上游接受）；
-//!   3. 国际版必须拿到 secretKey，国内版拿不到就退回单段 `apiKey`。
+//!      国内版**直接拿 OAuth 令牌当 biz 令牌用**（本文件因此没有那一步）；
+//!   2. 业务接口的 `Authorization` 头：国内版是**裸令牌**，国际版是
+//!      `Bearer {bizToken}`（参考实现逐字如此，实测两者都被上游接受）；
+//!   3. 国内版拿不到 secretKey 就退回单段 `apiKey`，国际版必须拿到。
 //!
 //! ── 硬约束 ──────────────────────────────────────────────────
 //! release 是 `panic=abort`：本文件零 unwrap/expect/panic；持锁不做网络
@@ -33,7 +33,7 @@ use serde_json::Value;
 use crate::server::core::auth_http::send_raw;
 use crate::server::errors::GatewayError;
 
-use super::region::Region;
+use super::site;
 
 /// 换取链路里每个请求的超时。
 ///
@@ -59,11 +59,11 @@ const DEFAULT_PROJECT_MARKER: &str = "默认项目";
 /// 换取编码套餐凭证：成功返回**直接可用的**推理凭证串。
 ///
 /// 返回值就是发给推理端点的 `Authorization: Bearer <它>`：
-/// 国际版恒为 `{apiKey}.{secret}`，国内版有 secret 时是两段、否则单段。
+/// 国内版有 secret 时是两段 `{apiKey}.{secret}`、否则单段 `{apiKey}`。
 ///
 /// 失败一律返回可读中文（带上游 `msg`），由调用方决定怎么落 ——
 /// 登录链上它是「登录失败」的原因，而不是一条静默的半成品账号。
-pub async fn resolve(region: Region, access_token: &str) -> Result<String, GatewayError> {
+pub async fn resolve(access_token: &str) -> Result<String, GatewayError> {
     let oauth_token = access_token.trim();
     if oauth_token.is_empty() {
         return Err(GatewayError::with_status(
@@ -71,58 +71,21 @@ pub async fn resolve(region: Region, access_token: &str) -> Result<String, Gatew
             "ZCode 登录响应里没有可换取推理凭证的登录态",
         ));
     }
-    let host = region.biz_host();
-    // 国际版：OAuth 令牌 → biz 令牌；国内版：OAuth 令牌直接当 biz 令牌
-    let biz_token = match region {
-        Region::Intl => z_login(host, oauth_token).await?,
-        Region::Cn => oauth_token.to_string(),
-    };
-    // 头形态两地不同（见模块头第 2 条）
-    let authorization = match region {
-        Region::Intl => format!("Bearer {biz_token}"),
-        Region::Cn => biz_token,
-    };
+    let host = site::BIZ_HOST;
+    // 国内版：OAuth 令牌**直接当** biz 令牌（国际版要先走一次 `z/login`，
+    // 见 `zcode_intl::coding_key`），业务接口的 `Authorization` 用**裸令牌**。
+    let authorization = oauth_token.to_string();
 
     let (org_id, project_id) = customer_info(host, &authorization).await?;
     let api_key = find_or_create_api_key(host, &authorization, &org_id, &project_id).await?;
     let secret = copy_secret_key(host, &authorization, &org_id, &project_id, &api_key).await?;
 
-    match region {
-        // 国际版必须有 secret：没有它签不了名，发出去必 401（参考实现同样
-        // 判登录失败，见模块头）。报错要指向「去哪看」而不是只说失败。
-        Region::Intl if secret.trim().is_empty() => Err(GatewayError::with_status(
-            502,
-            "ZCode 国际版未返回密钥 secret（无法用于推理），请在 z.ai 控制台确认编码套餐已开通后重试",
-        )),
-        Region::Intl => Ok(format!("{api_key}.{secret}")),
-        // 国内版拿不到 secret 也能用（单段 API Key）
-        Region::Cn if secret.trim().is_empty() => Ok(api_key),
-        Region::Cn => Ok(format!("{api_key}.{secret}")),
+    // 国内版拿不到 secret 也能用（单段 API Key）；国际版必须有 secret。
+    if secret.trim().is_empty() {
+        Ok(api_key)
+    } else {
+        Ok(format!("{api_key}.{secret}"))
     }
-}
-
-/// 国际版第一步：`POST {host}/api/auth/z/login`，用 OAuth 令牌换 biz 令牌。
-///
-/// 响应形状按参考实现取三种可能（`access_token` / `accessToken` /
-/// `data.access_token`）—— 上游在不同版本里换过位置，只认一种会静默拿到
-/// 空串，而空串在下一步表现为一个与「登录态坏了」无异的 401。
-async fn z_login(host: &str, oauth_token: &str) -> Result<String, GatewayError> {
-    let url = format!("{host}/api/auth/z/login");
-    let body = serde_json::json!({ "token": oauth_token });
-    let payload = biz_request("POST", &url, "", Some(&body)).await?;
-    let token = payload
-        .get("access_token")
-        .or_else(|| payload.get("accessToken"))
-        .or_else(|| {
-            payload
-                .get("data")
-                .and_then(|data| data.get("access_token"))
-        })
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| GatewayError::with_status(502, "ZCode 登录换取失败：上游未返回访问令牌"))?;
-    Ok(token.to_string())
 }
 
 /// 查默认机构与默认项目。

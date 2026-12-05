@@ -170,6 +170,9 @@ pub mod tabbit;
 pub mod trae;
 pub mod workbuddy;
 pub mod zcode;
+/// ZCode **国际版**（provider id `zcode-intl`）。与 [`zcode`] 是两套独立模块，
+/// 不是同一份实现按地区参数化 —— 依据见 `zcode_intl/mod.rs` 的模块头。
+pub mod zcode_intl;
 
 use serde_json::{json, Value};
 
@@ -350,16 +353,19 @@ pub enum ProviderKind {
     /// （国内 `open.bigmodel.cn` / 国际 `api.z.ai`）。所以「地区」在这一家
     /// 只影响推理平面与账号归属 —— 与 AutoClaw（两地各一整套域名）不同。
     ///
-    /// ── 与 [`ProviderKind::ZcodeIntl`] 同一份实现按地区参数化 ────
-    /// `zcode::adapter::ZcodeAdapter` 持有一个 `zcode::region::Region`，
-    /// 两个静态实例（`ZCODE_ADAPTER` / `ZCODE_INTL_ADAPTER`）由 `adapter_for`
-    /// 按 kind 给出。地区 → provider 的互查在 `zcode::region::Region`
-    /// （`kind` / `provider_id` / `from_provider_id`），别处不要再写
-    /// `"zcode"` / `"zcode-intl"` 这类字面量。
+    /// ── 与 [`ProviderKind::ZcodeIntl`] 是**两套独立模块** ────────
+    /// 2026-12 起 `zcode/`（国内）与 `zcode_intl/`（国际）各自是一整套：上游
+    /// 3.6.2 的 `wasm/zcode` 与 `wasm/zcode-intl` 那 28 个 `.rs` 文件去格式化后
+    /// **语义零相同**，两地不是「同一套协议 + 两张常量表」。最要紧的是错误码表
+    /// （国际版没有 1309/1311/1313/1314/1315 套餐权限档、没有 1000~1004 凭证码，
+    /// 而 3008/3009 与 1302 在国内是 `fatal`、在国际是 `quota_limited`）。
+    /// `adapter_for` 因此按 kind 分别给 `zcode::adapter::ZCODE_ADAPTER` 与
+    /// `zcode_intl::adapter::ZCODE_ADAPTER`；站点身份各在 `site.rs`，
+    /// 别处不要再写 `"zcode"` / `"zcode-intl"` 这类字面量。
     Zcode,
-    /// ZCode **国际版**（`zcode-intl`）。与 [`ProviderKind::Zcode`] 同一套协议、
-    /// 同一个 zcode 平面，只有推理平面（`api.z.ai`）与 OAuth 的 `provider`
-    /// 取值（`zai`）不同。
+    /// ZCode **国际版**（`zcode-intl`）。与 [`ProviderKind::Zcode`] 同一个 zcode
+    /// 平面，但**代码是两套**：推理平面 `api.z.ai`、OAuth 的 `provider` 取值
+    /// `zai`，外加错误码表 / 凭证换取 / 模型目录三处刻意不同的实现。
     ///
     /// ── 为什么两个地区是两家 provider（与 AutoClaw / Cline / Accio 同一思路）──
     /// 把地区做成「一家的一个字段」的后果那三次已经各说过一遍：地区成了**账号
@@ -983,8 +989,10 @@ pub fn label_of(id: &str) -> String {
 /// `match id { "zcode" => ... }`。
 pub fn gateway_prompt_note(id: &str) -> Option<&'static str> {
     match kind_from_id(id)? {
-        // 国内版 / 国际版是同一条通道形态（活动套餐端点两地相同），要求一致
-        ProviderKind::Zcode | ProviderKind::ZcodeIntl => Some(zcode::OFFICIAL_PROMPT_NOTE),
+        // 两地是同一条通道形态（活动套餐端点两地相同），要求一致 —— 但分叉后
+        // 各自读自己的那份常量（文案逐字相同，来源各归各家）。
+        ProviderKind::Zcode => Some(zcode::OFFICIAL_PROMPT_NOTE),
+        ProviderKind::ZcodeIntl => Some(zcode_intl::OFFICIAL_PROMPT_NOTE),
         _ => None,
     }
 }
@@ -997,8 +1005,11 @@ pub fn gateway_prompt_note(id: &str) -> Option<&'static str> {
 /// 而不是显示一个 0 或一个假数字。
 pub fn gateway_prompt_chars(id: &str) -> Option<usize> {
     match kind_from_id(id)? {
-        ProviderKind::Zcode | ProviderKind::ZcodeIntl => {
+        ProviderKind::Zcode => {
             Some(zcode::official_prompt_approx_chars()).filter(|chars| *chars > 0)
+        }
+        ProviderKind::ZcodeIntl => {
+            Some(zcode_intl::official_prompt_approx_chars()).filter(|chars| *chars > 0)
         }
         _ => None,
     }
@@ -1013,7 +1024,8 @@ pub fn gateway_prompt_chars(id: &str) -> Option<usize> {
 /// 一份空文本放上界面，用户一保存就等于把官方原文清空了。
 pub fn gateway_prompt_blocks(id: &str) -> Option<crate::server::core::prompt::GatewayBlocks> {
     match kind_from_id(id)? {
-        ProviderKind::Zcode | ProviderKind::ZcodeIntl => zcode::official_prompt_blocks(),
+        ProviderKind::Zcode => zcode::official_prompt_blocks(),
+        ProviderKind::ZcodeIntl => zcode_intl::official_prompt_blocks(),
         _ => None,
     }
 }

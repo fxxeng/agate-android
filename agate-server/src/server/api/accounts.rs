@@ -298,6 +298,29 @@ fn decode_segment(value: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| value.to_string())
 }
 
+/// 这条 ZCode 账号是不是**国际版**（领取接口按它分派到 `zcode_claim_intl`）。
+///
+/// 2026-12 分叉后 `zcode` / `zcode_intl` 两家的领取链是两份（`Discovery` /
+/// `ClaimOutcome` / `CaptchaConfig` 都是两套类型），而**入口 URL 不变** ——
+/// 因此这里按账号记录上的 `provider` 选实现。
+///
+/// 取不到记录时按**国内版**收：真正找不到账号的那条错误由两家各自的
+/// `load_target` 报（文案带地区），这里不重复判「在不在」。
+fn zcode_claim_is_intl(state: &ServerState, account_id: &str) -> bool {
+    state
+        .store()
+        .zcode_account_record(account_id)
+        .and_then(|record| {
+            record
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(|provider| {
+                    provider == crate::server::core::providers::zcode_intl::site::PROVIDER_ID
+                })
+        })
+        .unwrap_or(false)
+}
+
 // ─── axum 入口 ──────────────────────────────────────────────
 
 /// `/api/accounts`（无尾段）与 `/api/accounts/{*rest}` 共用的入口。
@@ -466,12 +489,18 @@ pub async fn dispatch(
         if let Some(id) = rest.strip_suffix("/zcode-claim/captcha-config") {
             let id = decode_segment(id);
             if !id.is_empty() {
+                if zcode_claim_is_intl(&state, &id) {
+                    return super::zcode_claim_intl::captcha_config(&state, &id).await;
+                }
                 return super::zcode_claim::captcha_config(&state, &id).await;
             }
         }
         if let Some(id) = rest.strip_suffix("/zcode-claim/preview") {
             let id = decode_segment(id);
             if !id.is_empty() {
+                if zcode_claim_is_intl(&state, &id) {
+                    return super::zcode_claim_intl::preview(&state, &id).await;
+                }
                 return super::zcode_claim::preview(&state, &id).await;
             }
         }
@@ -493,6 +522,9 @@ pub async fn dispatch(
         if let Some(id) = rest.strip_suffix("/zcode-claim") {
             let id = decode_segment(id);
             if !id.is_empty() {
+                if zcode_claim_is_intl(&state, &id) {
+                    return super::zcode_claim_intl::claim_plan(&state, &id, body).await;
+                }
                 return super::zcode_claim::claim_plan(&state, &id, body).await;
             }
         }
@@ -947,8 +979,14 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
             kind @ (crate::server::core::providers::ProviderKind::Zcode
             | crate::server::core::providers::ProviderKind::ZcodeIntl),
         ) => {
-            let region = crate::server::core::providers::zcode::region::Region::from_kind(kind)
-                .unwrap_or(crate::server::core::providers::zcode::region::Region::Cn);
+            use crate::server::core::account_store::ZcodeAccountInput;
+            use crate::server::core::providers::{zcode, zcode_intl};
+            let is_intl = kind == crate::server::core::providers::ProviderKind::ZcodeIntl;
+            let edition_label = if is_intl {
+                zcode_intl::site::LABEL
+            } else {
+                zcode::site::LABEL
+            };
             // ── 文件导入（对齐上游 `NormalizeSource::FileText`）──────────
             // 文件就是一份含 accessToken / jwt 的凭证 JSON，解析后走**与粘贴
             // 同一条**取值链（下面的 `text_field`），不复刻第二套字段映射。
@@ -966,8 +1004,7 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
                         return management_error(
                             400,
                             format!(
-                                "ZCode {}不支持导入桌面端登录态，请用「网页登录」或粘贴凭证添加账号",
-                                region.label()
+                                "ZCode {edition_label}不支持导入桌面端登录态，请用「网页登录」或粘贴凭证添加账号"
                             ),
                         );
                     }
@@ -996,29 +1033,64 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
                     "请至少填写 accessToken（用于转发）或 jwt（用于领取套餐）",
                 );
             }
-            let credentials =
-                crate::server::core::providers::zcode::credentials::ZcodeCredentials {
-                    region,
-                    access_token,
-                    jwt,
-                    user_id: text_field("userId"),
-                    // 设备标识是领取链路的活动期要求（见 `credentials.rs` 的模块头）：
-                    // 用户没给就新生成一个，随凭证落盘后跨请求稳定
-                    device_mid: crate::server::core::providers::zcode::credentials::new_device_mid(
-                    )
-                    .unwrap_or_default(),
-                };
+            let user_id = text_field("userId");
             // 来源标记：文件导入的账号与粘贴的等价（都能独立转发），只是文案上
             // 好区分「这份是从别处带过来的」。
-            store.add_zcode_account(
-                &credentials,
-                import_name,
-                if auth_file_content.is_some() {
-                    "file"
-                } else {
-                    "manual"
-                },
-            )
+            let source = if auth_file_content.is_some() {
+                "file"
+            } else {
+                "manual"
+            };
+            // ── 按 kind 走对应那一套 `credentials`（2026-12 分叉）──────
+            // 两家的 `ZcodeCredentials` 是两个类型，派生值（账号 id 前缀、展示名
+            // 里的地区标签、有效期解析）各按本家规则算；存储层只收 provider
+            // 中立的 `ZcodeAccountInput`。
+            //
+            // 设备标识是领取链路的活动期要求（见 `credentials.rs` 的模块头）：
+            // 用户没给就新生成一个，随凭证落盘后跨请求稳定。
+            if is_intl {
+                let credentials = zcode_intl::credentials::ZcodeCredentials {
+                    access_token,
+                    jwt,
+                    user_id,
+                    device_mid: zcode_intl::credentials::new_device_mid().unwrap_or_default(),
+                };
+                store.add_zcode_account(
+                    ZcodeAccountInput {
+                        provider: zcode_intl::site::PROVIDER_ID,
+                        access_token: &credentials.access_token,
+                        jwt: &credentials.jwt,
+                        user_id: &credentials.user_id,
+                        device_mid: &credentials.device_mid,
+                        account_id: credentials.account_id(),
+                        display_name: credentials.display_name(),
+                        expires_at_ms: zcode_intl::credentials::expires_at_ms(&credentials),
+                    },
+                    import_name,
+                    source,
+                )
+            } else {
+                let credentials = zcode::credentials::ZcodeCredentials {
+                    access_token,
+                    jwt,
+                    user_id,
+                    device_mid: zcode::credentials::new_device_mid().unwrap_or_default(),
+                };
+                store.add_zcode_account(
+                    ZcodeAccountInput {
+                        provider: zcode::site::PROVIDER_ID,
+                        access_token: &credentials.access_token,
+                        jwt: &credentials.jwt,
+                        user_id: &credentials.user_id,
+                        device_mid: &credentials.device_mid,
+                        account_id: credentials.account_id(),
+                        display_name: credentials.display_name(),
+                        expires_at_ms: zcode::credentials::expires_at_ms(&credentials),
+                    },
+                    import_name,
+                    source,
+                )
+            }
         }
         // Trae：**粘贴凭据**（`accessToken` / `refreshToken` / 设备三件套）→ 手动添加。
         // 「网页登录」是另一条链路（`api::session::login_start` 的 Trae 分支 →

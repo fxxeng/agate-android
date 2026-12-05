@@ -547,11 +547,7 @@ impl AccountStore {
                 "enterpriseName": record.enterprise_name(),
             },
         });
-        if crate::server::core::providers::zcode::region::Region::from_provider_id(
-            &record.provider(),
-        )
-        .is_some()
-        {
+        if super::is_zcode_family(&record.provider()) {
             if let Some(object) = session.as_object_mut() {
                 for (key, value) in [
                     ("jwt", record.jwt()),

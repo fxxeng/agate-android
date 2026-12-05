@@ -56,7 +56,7 @@ use serde_json::{json, Value};
 
 use crate::server::core::providers::zcode::activation;
 use crate::server::core::providers::zcode::claim::{self, ClaimFailure, ClaimOutcome};
-use crate::server::core::providers::zcode::region::Region;
+use crate::server::core::providers::zcode::site;
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::errors::management_error;
 use crate::server::http::{ok_json, parse_body};
@@ -69,8 +69,6 @@ use crate::server::ServerState;
 /// 列只认各家共用的那几个），因此这里读的是记录的 JSON 形态而不是会话形态。
 /// `accessToken` 那条路（转发）才走会话（见 `providers::zcode::adapter`）。
 struct ClaimTarget {
-    /// 地区（决定上游 `provider` 取值与提示文案）
-    region: Region,
     /// 套餐令牌（领取的必要条件）
     jwt: String,
     /// 设备标识（上游硬要求，UUID 形态；缺失时已由存储层生成并落盘）
@@ -96,8 +94,9 @@ fn load_target(state: &ServerState, account_id: &str) -> Result<ClaimTarget, (i3
         .zcode_account_record(account_id)
         .ok_or_else(|| (404, "找不到该 ZCode 账号".to_string()))?;
     let provider_id = record.get("provider").and_then(Value::as_str).unwrap_or("");
-    let region = Region::from_provider_id(provider_id)
-        .ok_or_else(|| (400, "该账号不是 ZCode 账号".to_string()))?;
+    if provider_id != site::PROVIDER_ID {
+        return Err((400, "该账号不是 ZCode 国内版账号".to_string()));
+    }
     let text = |key: &str| {
         record
             .get(key)
@@ -116,7 +115,7 @@ fn load_target(state: &ServerState, account_id: &str) -> Result<ClaimTarget, (i3
             format!(
                 "该 ZCode {}账号没有套餐令牌（jwt），无法领取。请重新用「网页登录」添加，\
                  或在账号里补填 Coding Plan JWT",
-                region.label()
+                site::LABEL
             ),
         ));
     }
@@ -126,7 +125,6 @@ fn load_target(state: &ServerState, account_id: &str) -> Result<ClaimTarget, (i3
         .zcode_device_mid_or_create(if id.is_empty() { account_id } else { &id })
         .filter(|value| !value.trim().is_empty());
     Ok(ClaimTarget {
-        region,
         jwt,
         device_mid,
         user_id: text("userId"),
@@ -157,20 +155,20 @@ async fn report_activation(
             "[Claim]",
             &format!(
                 "ZCode {}账号「{}」没有 userId，跳过激活事件上报",
-                target.region.label(),
+                site::LABEL,
                 target.name
             ),
         );
         return (None, None);
     }
     let device_mid = target.device_mid.as_deref().unwrap_or("");
-    match activation::report(target.region, &target.user_id, device_mid, proxy).await {
+    match activation::report(&target.user_id, device_mid, proxy).await {
         Ok(()) => {
             logging::verbose(
                 "[Claim]",
                 &format!(
                     "ZCode {}账号「{}」已上报激活事件（app_launch / app_daily_active）",
-                    target.region.label(),
+                    site::LABEL,
                     target.name
                 ),
             );
@@ -181,7 +179,7 @@ async fn report_activation(
                 "[Claim]",
                 &format!(
                     "ZCode {}账号「{}」激活事件上报失败：{error}",
-                    target.region.label(),
+                    site::LABEL,
                     target.name
                 ),
             );
@@ -233,7 +231,6 @@ pub async fn preview(state: &ServerState, account_id: &str) -> axum::response::R
     };
     let proxy = account_proxy(state, account_id);
     let discovery = claim::discover(
-        target.region,
         &target.jwt,
         target.device_mid.as_deref(),
         proxy.as_ref(),
@@ -250,7 +247,6 @@ pub async fn preview(state: &ServerState, account_id: &str) -> axum::response::R
         Ok(d) => {
             let (activated, activation_error) = report_activation(&target, proxy.as_ref()).await;
             match claim::discover(
-                target.region,
                 &target.jwt,
                 target.device_mid.as_deref(),
                 proxy.as_ref(),
@@ -263,7 +259,7 @@ pub async fn preview(state: &ServerState, account_id: &str) -> axum::response::R
                             "[Claim]",
                             &format!(
                                 "ZCode {}账号「{}」补报激活事件后重探：{} 份可领套餐",
-                                target.region.label(),
+                                site::LABEL,
                                 target.name,
                                 again.plans.len()
                             ),
@@ -279,7 +275,7 @@ pub async fn preview(state: &ServerState, account_id: &str) -> axum::response::R
                         "[Claim]",
                         &format!(
                             "ZCode {}账号「{}」补报激活后的重探失败：{}",
-                            target.region.label(),
+                            site::LABEL,
                             target.name,
                             error.message
                         ),
@@ -324,16 +320,11 @@ pub async fn captcha_config(state: &ServerState, account_id: &str) -> axum::resp
         Some(record) => record,
         None => return management_error(404, "找不到该 ZCode 账号"),
     };
-    let region = match record
-        .get("provider")
-        .and_then(Value::as_str)
-        .and_then(Region::from_provider_id)
-    {
-        Some(region) => region,
-        None => return management_error(400, "该账号不是 ZCode 账号"),
-    };
+    if record.get("provider").and_then(Value::as_str) != Some(site::PROVIDER_ID) {
+        return management_error(400, "该账号不是 ZCode 国内版账号");
+    }
     let proxy = account_proxy(state, account_id);
-    match claim::captcha_config(region, proxy.as_ref()).await {
+    match claim::captcha_config(proxy.as_ref()).await {
         // `enabled: false` 或配置不全 → 前端不弹滑块（见 claim::captcha_config 的说明）
         Ok(None) => ok_json(json!({ "enabled": false })),
         Ok(Some(config)) => ok_json(json!({
@@ -405,7 +396,6 @@ pub async fn claim_plan(
     let plan_id = if requested_plan_id.is_empty() {
         // 没点名就探测一次，取优先级最高的那个
         match claim::discover(
-            target.region,
             &target.jwt,
             target.device_mid.as_deref(),
             proxy.as_ref(),
@@ -435,7 +425,6 @@ pub async fn claim_plan(
         // 点名领取：也做一次只取的发现，把 campaign id 捞出来用于回执；失败就
         // 跳过回执（套餐额度仍由 claim 决定），不让额外一趟拖累主流程。
         if let Ok(discovery) = claim::discover(
-            target.region,
             &target.jwt,
             target.device_mid.as_deref(),
             proxy.as_ref(),
@@ -454,7 +443,6 @@ pub async fn claim_plan(
     };
 
     let outcome = claim::claim(
-        target.region,
         &target.jwt,
         &plan_id,
         &captcha_verify_param,
@@ -475,14 +463,13 @@ pub async fn claim_plan(
                 "[Claim]",
                 &format!(
                     "✅ ZCode {}账号「{}」领取成功：{plan_id}",
-                    target.region.label(),
+                    site::LABEL,
                     target.name
                 ),
             );
             let claimed_at = record_claim(state, account_id, &plan_id);
             // 领取成功：按来源活动逐个回执（失败只记日志，不改领取结果）
             let marketing_errors = claim::confirm_campaigns(
-                target.region,
                 &target.jwt,
                 target.device_mid.as_deref(),
                 proxy.as_ref(),
@@ -520,7 +507,7 @@ pub async fn claim_plan(
                 "[Claim]",
                 &format!(
                     "ZCode {}账号「{}」领取失败：{}（{code}）—— {message}",
-                    target.region.label(),
+                    site::LABEL,
                     target.name,
                     failure.label()
                 ),
@@ -538,7 +525,6 @@ pub async fn claim_plan(
             // 其余失败（验证码 / 额度 / 未登录）不回执。回执失败只记日志。
             let marketing_errors = if already_claimed {
                 claim::confirm_campaigns(
-                    target.region,
                     &target.jwt,
                     target.device_mid.as_deref(),
                     proxy.as_ref(),

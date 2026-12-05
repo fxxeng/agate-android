@@ -50,7 +50,7 @@ use crate::server::core::proxies::ResolvedProxy;
 
 use super::claim::app_version;
 use super::credentials::new_uuid;
-use super::region::Region;
+use super::site;
 
 /// 事件上报路径（参考实现 `EVENT_REPORT_URL` 的后半段）
 const EVENT_REPORT_PATH: &str = "/api/v1/event/report";
@@ -86,7 +86,6 @@ const SCREEN_RESOLUTION: &str = "2560x1440";
 ///
 /// 返回 `Err` 是一句给用户看的原因（网络失败 / 上游拒绝 / 缺身份）。
 pub async fn report(
-    region: Region,
     user_id: &str,
     device_mid: &str,
     proxy: Option<&ResolvedProxy>,
@@ -99,7 +98,7 @@ pub async fn report(
                 .to_string(),
         );
     }
-    let url = format!("{}{EVENT_REPORT_PATH}", region.zcode_origin());
+    let url = format!("{}{EVENT_REPORT_PATH}", site::ZCODE_ORIGIN);
     let (timezone, os_version) = tokio::join!(probe_timezone(), probe_os_version());
     // ── 一条失败不阻止下一条（与参考实现的一处不同）──────────────
     // 参考实现在第一条事件失败时就返回。这里两条都发、把**第一个**失败原因带走：

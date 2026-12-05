@@ -3,9 +3,9 @@
 //!
 //! ── 地区为什么不落进记录 JSON ────────────────────────────────
 //! 本家的地区**已经编码在 provider id 里**（`zcode` / `zcode-intl`），
-//! 而记录自带 `provider` 字段 —— 因此地区可由 `Region::from_provider_id`
-//! 直接还原，不需要再存一份 region 字段（存了就有两处事实来源，漂移时
-//! 「provider 说是国内版、字段说是国际版」会静默打到错误的推理域名）。
+//! 而记录自带 `provider` 字段 —— 因此地区可由 provider id 直接还原，不需要
+//! 再存一份 region 字段（存了就有两处事实来源，漂移时「provider 说是国内版、
+//! 字段说是国际版」会静默打到错误的推理域名）。
 //! 这与 Qoder / AutoClaw 那两家不同：它们的两个地区**共用**一套 provider id
 //! 家族的判定方式不同，Qoder 把 region 存进 JSON 是因为它的 provider id
 //! 只有一个（`qoder`），地区只能落在记录里。
@@ -17,9 +17,52 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::server::core::providers::zcode::credentials::ZcodeCredentials;
-use crate::server::core::providers::zcode::region::Region;
-use crate::server::core::providers::{kind_id, ProviderKind};
+use crate::server::core::providers::{kind_id, zcode, zcode_intl, ProviderKind};
+
+/// 落一条 ZCode 账号的输入（**两家共用这份存储层**）。
+///
+/// 2026-12 分叉后 `zcode` / `zcode_intl` 各有一套 `ZcodeCredentials`，而存储层
+/// 只有一份（它本来就按 provider id 分组，与协议无关）。因此这里收一个
+/// provider 中立的结构：登录 / 粘贴各自用**自己那一套** `credentials` 填好
+/// 派生值（`account_id` / `display_name` / `expires_at_ms`）再交进来 ——
+/// 存储层不重复实现任何一条派生规则，也不会误用另一家的 `site` 常量。
+pub struct ZcodeAccountInput<'a> {
+    /// 这条记录属于哪家（`zcode` / `zcode-intl`）
+    pub provider: &'a str,
+    /// 推理平面访问令牌（落 `accessToken`）
+    pub access_token: &'a str,
+    /// 套餐 JWT（落 `jwt`；可能为空）
+    pub jwt: &'a str,
+    /// 上游用户 id（落 `userId`；「填凭证」那条路可能为空）
+    pub user_id: &'a str,
+    /// 设备标识（落 `deviceMid`）
+    pub device_mid: &'a str,
+    /// 由调用方按本家规则派生的账号 id（`user_id` 非空时用）
+    pub account_id: String,
+    /// 由调用方按本家规则派生的展示名
+    pub display_name: String,
+    /// 访问令牌 / 套餐 JWT 的过期时刻（毫秒；解不出给 `None`，
+    /// 由调用方用本家的 `credentials::expires_at_ms` 算）
+    pub expires_at_ms: Option<f64>,
+}
+
+/// 两家的账号 id 前缀（给没有 userId 的匿名账号用）。
+fn account_id_prefix(provider: &str) -> &'static str {
+    if provider == zcode_intl::site::PROVIDER_ID {
+        zcode_intl::site::ACCOUNT_ID_PREFIX
+    } else {
+        zcode::site::ACCOUNT_ID_PREFIX
+    }
+}
+
+/// 两家的展示名（`ZCode 国内版 · <userId>`）。
+fn edition_label(provider: &str) -> &'static str {
+    if provider == zcode_intl::site::PROVIDER_ID {
+        zcode_intl::site::LABEL
+    } else {
+        zcode::site::LABEL
+    }
+}
 use crate::server::logging;
 
 use super::priority::next_free_priority;
@@ -34,15 +77,14 @@ impl AccountStore {
         let guard = self.guard();
         if !account_id.is_empty() {
             let record = self.record_by_id(&guard, account_id)?;
-            return (Region::from_provider_id(&record.provider()).is_some())
-                .then(|| record.to_value());
+            return (super::is_zcode_family(&record.provider())).then(|| record.to_value());
         }
         // 不带 id 时按**两家一起**找：调用方（领取任务的「有没有账号可用」判定）
         // 不关心地区，只要有任意一家可用即可
-        Region::ALL
+        [zcode::site::PROVIDER_ID, zcode_intl::site::PROVIDER_ID]
             .into_iter()
-            .filter_map(|region| {
-                self.records_for_provider(&guard, region.provider_id())
+            .filter_map(|provider| {
+                self.records_for_provider(&guard, provider)
                     .into_iter()
                     .filter(|record| record.enabled() && record.has_token())
                     .min_by_key(|record| record.order_key())
@@ -67,11 +109,11 @@ impl AccountStore {
     /// （与 `custom_accounts::account_id_for` 同一处置）。
     pub fn add_zcode_account(
         &self,
-        credentials: &ZcodeCredentials,
+        credentials: ZcodeAccountInput<'_>,
         name: Option<&str>,
         source: &str,
     ) -> Result<Value, AccountStoreError> {
-        let provider_id = credentials.region.provider_id();
+        let provider_id = credentials.provider;
         let user_id = credentials.user_id.trim();
         let guard = self.guard();
         let existing = if user_id.is_empty() {
@@ -83,8 +125,8 @@ impl AccountStore {
         };
         let id = match existing.as_ref() {
             Some(record) => record.id().to_string(),
-            None if user_id.is_empty() => anonymous_account_id(credentials.region)?,
-            None => credentials.account_id(),
+            None if user_id.is_empty() => anonymous_account_id(provider_id)?,
+            None => credentials.account_id.clone(),
         };
         // 新建时确认这个 id 没被任何人（含别家）占用 —— 主键查询，只读一行
         if existing.is_none() && self.record_by_id(&guard, &id).is_some() {
@@ -103,7 +145,7 @@ impl AccountStore {
                     .map(StoredAccount::name)
                     .filter(|value| !value.is_empty())
             })
-            .unwrap_or_else(|| credentials.display_name());
+            .unwrap_or_else(|| credentials.display_name.clone());
 
         let mut fields = existing
             .as_ref()
@@ -179,9 +221,8 @@ impl AccountStore {
         // 有效期（账号页「有效期」列读它，键名见 `ui/accounts-groups.js` 给本家
         // 登记的那一行：`expiry: 'expiresAt'`）。解不出就**不写** —— 保留既有值
         // （重新添加时不该把上次的时间洗掉），也从编一个假时间。
-        if let Some(expires_at) =
-            crate::server::core::providers::zcode::credentials::expires_at_ms(credentials)
-        {
+        // 派生规则在两家的 `credentials::expires_at_ms` 里，由调用方算好传进来。
+        if let Some(expires_at) = credentials.expires_at_ms {
             fields.insert("expiresAt".to_string(), Value::from(expires_at));
         }
         // 清掉别家形状的遗留键（同一条记录被换家复用时才会存在）
@@ -203,7 +244,7 @@ impl AccountStore {
             "[Accounts]",
             &format!(
                 "✅ ZCode {}账号已保存（优先级 {priority}）",
-                credentials.region.label()
+                edition_label(provider_id)
             ),
         );
         Ok(self.public_account(&record))
@@ -215,8 +256,9 @@ impl AccountStore {
     /// `edition` 放地区标识、`editionLabel` 放中文标签，于是界面上
     /// 「ZCode 国内版 / 国际版」的显示复用既有那一列。
     pub fn to_zcode_public_account(&self, record: &StoredAccount) -> Value {
-        let region = Region::from_provider_id(&record.provider());
-        let available = record.has_token() && region.is_some();
+        let provider = record.provider();
+        let is_family = super::is_zcode_family(&provider);
+        let available = record.has_token() && is_family;
         let jwt_present = record
             .get("jwt")
             .and_then(Value::as_str)
@@ -231,15 +273,19 @@ impl AccountStore {
         }
         public.insert(
             "edition".to_string(),
-            region
-                .map(|value| Value::String(value.provider_id().to_string()))
-                .unwrap_or(Value::Null),
+            if is_family {
+                Value::String(provider.clone())
+            } else {
+                Value::Null
+            },
         );
         public.insert(
             "editionLabel".to_string(),
-            region
-                .map(|value| Value::String(value.label().to_string()))
-                .unwrap_or(Value::Null),
+            if is_family {
+                Value::String(edition_label(&provider).to_string())
+            } else {
+                Value::Null
+            },
         );
         // 本家没有续期协议（见 `zcode::adapter` 的模块头），因此恒 false ——
         // 前端据此不给这个账号显示「续期」类按钮，而不是点了才报错
@@ -493,11 +539,11 @@ pub(crate) const _ZCODE_PROVIDER_ID: &str = kind_id(ProviderKind::Zcode);
 /// 条的 id，进而被当成同一个账号合并掉（理由见 `add_zcode_account`）。
 /// 随机源失败时如实报错，不落一条 id 可靠性没保证的记录（与
 /// `custom_accounts::account_id_for` 同一口径：宁可让用户重试一次）。
-fn anonymous_account_id(region: Region) -> Result<String, AccountStoreError> {
+fn anonymous_account_id(provider: &str) -> Result<String, AccountStoreError> {
     let mut bytes = [0u8; 6];
     getrandom::getrandom(&mut bytes).map_err(|_| {
         AccountStoreError::new("无法生成安全的随机账号 id（系统随机源不可用），请重试", 500)
     })?;
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(format!("{}anon-{hex}", region.account_id_prefix()))
+    Ok(format!("{}anon-{hex}", account_id_prefix(provider)))
 }

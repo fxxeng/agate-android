@@ -62,7 +62,7 @@ use crate::server::core::proxies::ResolvedProxy;
 use crate::server::errors::GatewayError;
 
 use super::balance::{compact_number, number_of};
-use super::region::Region;
+use super::site;
 
 /// 单次请求超时（与领取 / 余额查询同一档：同一个上游上的轻量只读调用，
 /// 而 `egress` 的默认 read_timeout 是 600 秒 —— 不设总超时会让前端的
@@ -103,7 +103,6 @@ impl AuthForm {
 /// 失败语义按调用方契约：鉴权被拒 → 401（调用方据此提示重新登录），
 /// 其余上游错误 → 502（原文进 message）。
 pub(super) async fn query(
-    region: Region,
     token: &str,
     proxy: Option<&ResolvedProxy>,
 ) -> Result<Value, GatewayError> {
@@ -115,9 +114,8 @@ pub(super) async fn query(
             "ZCode 账号缺少编码套餐 API Key，请重新登录或补填凭证",
         ));
     }
-    let base = region
-        .env_override("MONITOR_BASE_URL")
-        .unwrap_or_else(|| region.monitor_base_url().to_string());
+    let base =
+        site::env_override("MONITOR_BASE_URL").unwrap_or_else(|| site::MONITOR_BASE_URL.to_string());
     let url = format!("{base}{QUOTA_PATH}");
     // 展示用的来源串（环境变量覆盖过基址时也如实反映）
     let source = format!("{}/api/monitor", base.trim_start_matches("https://"));

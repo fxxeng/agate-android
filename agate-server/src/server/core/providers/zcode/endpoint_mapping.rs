@@ -53,7 +53,7 @@ use crate::server::core::proxies::ResolvedProxy;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-use super::region::Region;
+use super::site;
 
 /// `GET /api/v1/agent/configs`（参考实现 `CONFIG_PATH`，与验证码配置的
 /// `client/configs` 是**两个**接口：这份要凭证、那份匿名）
@@ -66,32 +66,35 @@ const REQUEST_TIMEOUT_MS: u64 = 5_000;
 /// 表上限（与参考实现 `MAX_MAPPING_ENTRIES` 同值，见模块头）
 const MAX_ENTRIES: usize = 256;
 
-/// 按地区存的快照：`None`（缺键）= 从没拉到过。值用 `Arc` 让 `apply` 的读
+/// 本模块的映射快照：`None` = 从没拉到过。值用 `Arc` 让 `apply` 的读
 /// （持锁）只做一次 clone-free 查表。
-static SNAPSHOTS: OnceLock<RwLock<HashMap<Region, Arc<HashMap<String, String>>>>> = OnceLock::new();
+///
+/// 分叉前这里是按 `Region` 分槽的一张表；两地各自一份模块之后，一份模块只服务
+/// 一家，单槽即可（国际版的快照在 `zcode_intl::endpoint_mapping` 里）。
+static SNAPSHOT: OnceLock<RwLock<Option<Arc<HashMap<String, String>>>>> = OnceLock::new();
 
-fn snapshots() -> &'static RwLock<HashMap<Region, Arc<HashMap<String, String>>>> {
-    SNAPSHOTS.get_or_init(|| RwLock::new(HashMap::new()))
+fn snapshot() -> &'static RwLock<Option<Arc<HashMap<String, String>>>> {
+    SNAPSHOT.get_or_init(|| RwLock::new(None))
 }
 
 /// 环境变量停用开关（见模块头「逃生口」）。只在同步循环里调。
-pub(super) fn disabled(region: Region) -> bool {
-    region.env_override("DISABLE_ENDPOINT_MAPPING").is_some()
+pub(super) fn disabled() -> bool {
+    site::env_override("DISABLE_ENDPOINT_MAPPING").is_some()
 }
 
-/// 清掉某地区的快照（停用开关被打开时由同步循环调）。
-pub(super) fn clear(region: Region) {
+/// 清掉本模块的快照（停用开关被打开时由同步循环调）。
+pub(super) fn clear() {
     let removed = {
-        let mut guard = match snapshots().write() {
+        let mut guard = match snapshot().write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.remove(&region).is_some()
+        guard.take().is_some()
     };
     if removed {
         logging::log(
             "[ZCode]",
-            &format!("{} 的推理端点映射已停用（环境变量开关）", region.label()),
+            &format!("{} 的推理端点映射已停用（环境变量开关）", site::LABEL),
         );
     }
 }
@@ -101,15 +104,15 @@ pub(super) fn clear(region: Region) {
 /// 两条通道都过这里：编码套餐的开放平台 URL 是映射的主要对象，套餐池
 /// （`zcode.z.ai`）的 URL 若也被上游映射（表是服务端控制的、可能增长），
 /// 跟随同一张表与官方客户端的语义一致。
-pub fn apply(region: Region, url: &str) -> String {
+pub fn apply(url: &str) -> String {
     let Some(key) = routing_key(url) else {
         return url.to_string();
     };
-    let guard = match snapshots().read() {
+    let guard = match snapshot().read() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let Some(target) = guard.get(&region).and_then(|table| table.get(&key)) else {
+    let Some(target) = guard.as_ref().and_then(|table| table.get(&key)) else {
         return url.to_string();
     };
     rewrite_with_query(target, url)
@@ -121,13 +124,12 @@ pub fn apply(region: Region, url: &str) -> String {
 /// 「上游现在没有映射」，把旧快照清掉才与上游口径一致；网络失败则**不动
 /// 现值**（fail-open 的另一半：拉不到不等于没有）。
 pub(super) async fn refresh(
-    region: Region,
     credential: Option<&str>,
     proxy: Option<&ResolvedProxy>,
 ) -> Result<(usize, bool), GatewayError> {
     let url = format!(
         "{}{AGENT_CONFIGS_PATH}?app_version={}&platform={}",
-        region.zcode_origin(),
+        site::ZCODE_ORIGIN,
         super::claim::urlencode(&super::claim::app_version()),
         super::claim::urlencode(super::claim::platform()),
     );
@@ -154,16 +156,16 @@ pub(super) async fn refresh(
     let payload = response.payload.unwrap_or(Value::Null);
     let table = parse_mapping(&payload);
     let count = table.len();
-    let mut guard = match snapshots().write() {
+    let mut guard = match snapshot().write() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let changed = match guard.get(&region) {
+    let changed = match guard.as_ref() {
         Some(existing) => existing.as_ref() != &table,
         None => true,
     };
     if changed {
-        guard.insert(region, Arc::new(table));
+        *guard = Some(Arc::new(table));
     }
     Ok((count, changed))
 }

@@ -22,37 +22,132 @@
 //! 上游到点会作废 flow，再轮询只是白打上游；本地超时则兜住「上游没给
 //! expires_at」的情形（`CliLogin::expires_at()` 此时为 0，取 min 会变成
 //! 一个已过去的时刻，所以只在它非 0 时参与取min）。
+//!
+//! ── 2026-12 分叉：按 kind 分派到两套独立模块 ─────────────────
+//! `zcode`（国内）与 `zcode_intl`（国际）各自有完整的 `oauth` / `coding_key` /
+//! `credentials`。本文件是**登录编排**（任务表、超时、取消、落账号），它不属于
+//! 任何一家，因此保留一份、按 `ProviderKind` 分派 —— 分叉的是 provider 模块，
+//! 不是登录编排。两家的类型不同（`CliLogin` / `ZcodeCredentials` 各有两个），
+//! 所以 poll 拿到凭证后立刻归一成 [`Raw`]，之后的换取与落库只看这个中立结构。
 
 use std::time::Duration;
 
 use serde_json::json;
 
-use crate::server::core::providers::kind_id;
-use crate::server::core::providers::zcode::coding_key;
-use crate::server::core::providers::zcode::oauth::CliLogin;
-use crate::server::core::providers::zcode::region::Region;
+use crate::server::core::account_store::ZcodeAccountInput;
+use crate::server::core::providers::{kind_id, zcode, zcode_intl, ProviderKind};
+use crate::server::errors::GatewayError;
 use crate::server::logging;
 
 use super::{finish_task_error, LoginService, LoginTaskHandle, LOGIN_TIMEOUT_MS};
 
+/// 一条已发起的登录流程（两家各一个类型，接口同形）。
+enum Flow {
+    Cn(zcode::oauth::CliLogin),
+    Intl(zcode_intl::oauth::CliLogin),
+}
+
+impl Flow {
+    /// 发起登录（按 kind 走对应那一套 `oauth`）
+    async fn start(kind: ProviderKind) -> Result<Self, GatewayError> {
+        match kind {
+            ProviderKind::ZcodeIntl => Ok(Self::Intl(zcode_intl::oauth::CliLogin::start().await?)),
+            _ => Ok(Self::Cn(zcode::oauth::CliLogin::start().await?)),
+        }
+    }
+
+    fn auth_url(&self) -> &str {
+        match self {
+            Self::Cn(flow) => flow.auth_url(),
+            Self::Intl(flow) => flow.auth_url(),
+        }
+    }
+
+    fn expires_at(&self) -> i64 {
+        match self {
+            Self::Cn(flow) => flow.expires_at(),
+            Self::Intl(flow) => flow.expires_at(),
+        }
+    }
+
+    fn poll_interval(&self) -> Duration {
+        match self {
+            Self::Cn(flow) => flow.poll_interval(),
+            Self::Intl(flow) => flow.poll_interval(),
+        }
+    }
+
+    /// 轮询一次；拿到凭证时立刻归一成 [`Raw`]（两家的 `ZcodeCredentials` 是
+    /// 两个不同类型，之后只认这个中立结构）。
+    async fn poll(&self) -> Result<Option<Raw>, GatewayError> {
+        match self {
+            Self::Cn(flow) => flow.poll().await.map(|item| {
+                item.map(|credentials| Raw {
+                    provider: zcode::site::PROVIDER_ID,
+                    label: zcode::site::LABEL,
+                    access_token: credentials.access_token.clone(),
+                    jwt: credentials.jwt.clone(),
+                    user_id: credentials.user_id.clone(),
+                    device_mid: credentials.device_mid.clone(),
+                    account_id: credentials.account_id(),
+                    display_name: credentials.display_name(),
+                    expires_at_ms: zcode::credentials::expires_at_ms(&credentials),
+                })
+            }),
+            Self::Intl(flow) => flow.poll().await.map(|item| {
+                item.map(|credentials| Raw {
+                    provider: zcode_intl::site::PROVIDER_ID,
+                    label: zcode_intl::site::LABEL,
+                    access_token: credentials.access_token.clone(),
+                    jwt: credentials.jwt.clone(),
+                    user_id: credentials.user_id.clone(),
+                    device_mid: credentials.device_mid.clone(),
+                    account_id: credentials.account_id(),
+                    display_name: credentials.display_name(),
+                    expires_at_ms: zcode_intl::credentials::expires_at_ms(&credentials),
+                })
+            }),
+        }
+    }
+}
+
+/// poll 拿到的凭证归一化后的样子（两家同形；派生值各按本家规则算好）。
+struct Raw {
+    provider: &'static str,
+    label: &'static str,
+    access_token: String,
+    jwt: String,
+    user_id: String,
+    device_mid: String,
+    account_id: String,
+    display_name: String,
+    expires_at_ms: Option<f64>,
+}
+
 impl LoginService {
-    /// 发起 ZCode 登录（两个地区同一套协议，`region` 决定打哪一站的推理面）。
+    /// 发起 ZCode 登录（按 `kind` 分派到国内 / 国际两套模块）。
     ///
-    /// 地区由调用方直接给定，不在这里解析字符串：API 层的地区来源是
-    /// **provider id**（`zcode` / `zcode-intl`），从 id 反查出 `Region` 后再传进来
-    /// —— 中间插一层「转成 edition 串、再解析回来」只会在取值漂移时静默落到
-    /// 国内版，而落错家的账号会稳定打错域名（转发时才暴露，且不像登录那样
-    /// 一眼可见）。
-    pub fn start_zcode_login(&self, region: Region) -> Result<LoginTaskHandle, String> {
+    /// 地区由调用方直接给定 kind，不在这里解析字符串：API 层的来源是
+    /// **provider id**（`zcode` / `zcode-intl`）—— 中间插一层「转成 edition 串、
+    /// 再解析回来」只会在取值漂移时静默落到国内版，而落错家的账号会稳定打错
+    /// 域名（转发时才暴露，且不像登录那样一眼可见）。
+    ///
+    /// 传入非 ZCode 系的 kind 直接报错（调用方 `api::session` 的 match 已经只
+    /// 会传那两个，这里是防御）。
+    pub fn start_zcode_login(&self, kind: ProviderKind) -> Result<LoginTaskHandle, String> {
+        if !matches!(kind, ProviderKind::Zcode | ProviderKind::ZcodeIntl) {
+            return Err("该提供商不是 ZCode 系".to_string());
+        }
+        let provider_id = kind_id(kind);
         // `edition` 传给任务表只影响日志与前端回显（登录窗口标题等）：
         // 用上游认得的那两个取值（cn / intl），而不是 provider id
-        let info = crate::server::core::endpoints::resolve_edition(Some(match region {
-            Region::Cn => "cn",
-            Region::Intl => "intl",
+        let info = crate::server::core::endpoints::resolve_edition(Some(match kind {
+            ProviderKind::ZcodeIntl => "intl",
+            _ => "cn",
         }));
-        let handle = self.new_handle_for_provider(info, kind_id(region.kind()));
+        let handle = self.new_handle_for_provider(info, provider_id);
         // 本地关联串（上游 flow_id 要到 init 之后才有，见模块头）
-        let state = format!("zcode-{}-{}", region.provider_id(), logging::now_ms());
+        let state = format!("zcode-{provider_id}-{}", logging::now_ms());
         handle.update(|task| {
             task.state = Some(state.clone());
         });
@@ -60,18 +155,25 @@ impl LoginService {
         let service = self.clone();
         let task = handle.clone();
         crate::spawn_task(async move {
-            service.run_zcode_login(task, region).await;
+            service.run_zcode_login(task, kind).await;
         });
         logging::log(
             "[Login]",
-            &format!("发起 ZCode {}网页登录（等待授权…）", region.label()),
+            &format!(
+                "发起 ZCode {}网页登录（等待授权…）",
+                if kind == ProviderKind::ZcodeIntl {
+                    zcode_intl::site::LABEL
+                } else {
+                    zcode::site::LABEL
+                }
+            ),
         );
         Ok(handle)
     }
 
-    async fn run_zcode_login(&self, handle: LoginTaskHandle, region: Region) {
+    async fn run_zcode_login(&self, handle: LoginTaskHandle, kind: ProviderKind) {
         // init：失败就直接结束（这一步拿不到授权地址，没有可等的东西）
-        let flow = match CliLogin::start(region).await {
+        let flow = match Flow::start(kind).await {
             Ok(flow) => flow,
             Err(error) => {
                 finish_task_error(&handle, &error.message);
@@ -117,7 +219,7 @@ impl LoginService {
             match flow.poll().await {
                 // 还没授权完 —— 继续等
                 Ok(None) => continue,
-                Ok(Some(mut credentials)) => {
+                Ok(Some(mut raw)) => {
                     // ── 先把 OAuth 令牌换成推理凭证 ────────────────────
                     // 轮询给的 `access_token` **不能直接用于推理**（拿它发出去
                     // 必 401），要先换一把编码套餐的 API Key —— 这一步是网络
@@ -125,15 +227,22 @@ impl LoginService {
                     // 状态查询一起挡住，而它可能耗时数秒（见 `coding_key` 的
                     // 模块头）。换取失败即登录失败：不落半条「能领套餐但发不出
                     // 请求」的账号（理由同参考实现，见那边模块头）。
-                    match coding_key::resolve(credentials.region, &credentials.access_token).await {
-                        Ok(key) => credentials.access_token = key,
+                    //
+                    // 两家的换取链不同（国际版多一步 `z/login`、且必须拿到
+                    // secret），因此按 provider 分派到各自的 `coding_key`。
+                    let exchanged = if raw.provider == zcode_intl::site::PROVIDER_ID {
+                        zcode_intl::coding_key::resolve(&raw.access_token).await
+                    } else {
+                        zcode::coding_key::resolve(&raw.access_token).await
+                    };
+                    match exchanged {
+                        Ok(key) => raw.access_token = key,
                         Err(error) => {
                             logging::log(
                                 "[Login]",
                                 &format!(
                                     "❌ ZCode {}登录换取推理凭证失败: {}",
-                                    credentials.region.label(),
-                                    error.message
+                                    raw.label, error.message
                                 ),
                             );
                             finish_task_error(&handle, &error.message);
@@ -146,20 +255,27 @@ impl LoginService {
                     if task.done || task.canceled {
                         return;
                     }
-                    match self.store.add_zcode_account(&credentials, None, "web") {
+                    let input = ZcodeAccountInput {
+                        provider: raw.provider,
+                        access_token: &raw.access_token,
+                        jwt: &raw.jwt,
+                        user_id: &raw.user_id,
+                        device_mid: &raw.device_mid,
+                        account_id: raw.account_id.clone(),
+                        display_name: raw.display_name.clone(),
+                        expires_at_ms: raw.expires_at_ms,
+                    };
+                    match self.store.add_zcode_account(input, None, "web") {
                         Ok(account) => {
                             task.session = Some(json!({
                                 "accountUid": account.get("id"),
                                 "nickname": account.get("name"),
-                                "edition": credentials.region.provider_id(),
-                                "provider": credentials.region.provider_id(),
+                                "edition": raw.provider,
+                                "provider": raw.provider,
                             }));
                             logging::log(
                                 "[Login]",
-                                &format!(
-                                    "✅ ZCode {}网页登录完成，账号已加入列表",
-                                    credentials.region.label()
-                                ),
+                                &format!("✅ ZCode {}网页登录完成，账号已加入列表", raw.label),
                             );
                         }
                         Err(error) => task.error = Some(error.message),

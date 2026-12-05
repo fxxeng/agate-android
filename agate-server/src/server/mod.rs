@@ -1066,7 +1066,11 @@ impl ServerState {
         core::sub_kernel::spawn_worker();
         // · ZCode 活动套餐「推理要不要验证码令牌」的配置同步（每 5 分钟；
         //   判据、代价与三条口径见 providers::zcode::config_sync 模块头）。
+        //   2026-12 分叉后两家各一份循环：两家的 `captcha` 池子、`site` 端点与
+        //   端点映射快照都是各自的，只跑一家会让另一家的「推理免码」结论永远停在
+        //   默认的「要码」（那会让它每次请求都去取令牌，而池子可能一直是空的）。
         core::providers::zcode::config_sync::spawn(state.store.clone());
+        core::providers::zcode_intl::config_sync::spawn(state.store.clone());
         // · 每账号自动余额查询的心跳循环（排期按账号各自算，见 usage_query）。
         core::usage_query::spawn_sweeper(state.store.clone());
 

@@ -92,7 +92,7 @@ use crate::server::errors::GatewayError;
 use crate::server::logging;
 
 use super::claim::{self, app_version, platform};
-use super::region::Region;
+use super::site;
 
 /// 余额接口的请求超时。与领取同一档（15 秒）：同一个网关、同一种低频只读调用，
 /// 而 `egress` 的默认 read_timeout 是 600 秒（给 SSE 长连接留的）——
@@ -135,11 +135,9 @@ pub(super) async fn query_usage(
     let record = store
         .zcode_account_record(account_id)
         .ok_or_else(|| GatewayError::with_status(404, "找不到该 ZCode 账号".to_string()))?;
-    let region = record
-        .get("provider")
-        .and_then(Value::as_str)
-        .and_then(Region::from_provider_id)
-        .ok_or_else(|| GatewayError::with_status(400, "该账号不是 ZCode 账号".to_string()))?;
+    if record.get("provider").and_then(Value::as_str) != Some(site::PROVIDER_ID) {
+        return Err(GatewayError::with_status(400, "该账号不是 ZCode 账号".to_string()));
+    }
     let text = |key: &str| {
         record
             .get(key)
@@ -166,7 +164,7 @@ pub(super) async fn query_usage(
         // 只有 billing 通道要它：监控通道不需要设备头（见 `monitor.rs`），
         // 「只粘了 API Key」的账号因此不会为一次查询平白落一条设备标识。
         let device_mid = store.zcode_device_mid_or_create(&account_id_owned);
-        match billing_channel(region, &jwt, device_mid.as_deref(), proxy.as_ref()).await {
+        match billing_channel(&jwt, device_mid.as_deref(), proxy.as_ref()).await {
             Ok(value) => {
                 // ── 「有套餐、但一个额度桶都没有」时补一条监控通道的窗口读数 ──
                 // 活动套餐（start-plan）的额度不落在 billing 的桶里：2026-10-10 实测
@@ -186,7 +184,7 @@ pub(super) async fn query_usage(
                 // 代价是这类账号每次余额查询会多打一次监控接口；它们本来就只有
                 // 一次 billing 调用（且回的是空），换来的是一条能画条的读数。
                 if !has_wallets(&value) && !coding_key.is_empty() {
-                    match super::monitor::query(region, &coding_key, proxy.as_ref()).await {
+                    match super::monitor::query(&coding_key, proxy.as_ref()).await {
                         Ok(windows) if has_wallets(&windows) => {
                             // 明细挂在合并**之后**：`credits` 读的是这份文档最终的
                             // `wallets`（此时是监控通道的窗口行），与余额列显示的完全
@@ -200,7 +198,7 @@ pub(super) async fn query_usage(
                                 &format!(
                                     "ZCode {}账号 {account_id_owned} 的套餐令牌通道没有额度桶，\
                                      监控通道也没读到读数（{}）",
-                                    region.label(),
+                                    site::LABEL,
                                     error.message
                                 ),
                             );
@@ -215,7 +213,7 @@ pub(super) async fn query_usage(
                     &format!(
                         "ZCode {}账号 {account_id_owned} 的套餐令牌通道未读到读数（{}），\
                          退回编码套餐 API Key 通道",
-                        region.label(),
+                        site::LABEL,
                         error.message
                     ),
                 );
@@ -224,14 +222,14 @@ pub(super) async fn query_usage(
         }
     }
     if !coding_key.is_empty() {
-        match super::monitor::query(region, &coding_key, proxy.as_ref()).await {
+        match super::monitor::query(&coding_key, proxy.as_ref()).await {
             Ok(value) => return Ok(with_credits(value)),
             Err(error) => {
                 logging::verbose(
                     "[Usage]",
                     &format!(
                         "ZCode {}账号 {account_id_owned} 的监控通道未读到读数（{}）",
-                        region.label(),
+                        site::LABEL,
                         error.message
                     ),
                 );
@@ -244,7 +242,7 @@ pub(super) async fn query_usage(
         // 补上任意一把就能查（两把各能读一条通道，见上表）
         return Err(
             crate::server::core::providers::adapter::usage_not_configured(
-                &format!("ZCode {}", region.label()),
+                &format!("ZCode {}", site::LABEL),
                 "Coding Plan JWT 或编码套餐 API Key",
             ),
         );
@@ -262,14 +260,26 @@ pub(super) async fn query_usage(
 /// 这是本家最早的读数路径，行为与候选链上线前逐字相同（`source` 是唯一新增
 /// 的键，排障用）。
 async fn billing_channel(
-    region: Region,
+    jwt: &str,
+    device_mid: Option<&str>,
+    proxy: Option<&ResolvedProxy>,
+) -> Result<Value, GatewayError> {
+    Ok(normalize(&fetch_billing(jwt, device_mid, proxy).await?))
+}
+
+/// billing 网关取数（原始 `data`；信封与错误分类见 [`billing_channel`] 的调用方）。
+///
+/// 单独成函数是因为有两处要它：余额查询要**归一化**后的形状，而目录收窄
+/// （[`super::catalog`]）要原始 `data` 里的模型名 —— 两条路各取所需，
+/// 但「怎么打这台网关、怎么判信封」只有一处。
+async fn fetch_billing(
     jwt: &str,
     device_mid: Option<&str>,
     proxy: Option<&ResolvedProxy>,
 ) -> Result<Value, GatewayError> {
     let url = format!(
         "{}{BALANCE_PATH}?app_version={}&platform={}",
-        region.zcode_origin(),
+        site::ZCODE_ORIGIN,
         claim::urlencode(&app_version()),
         claim::urlencode(platform())
     );
@@ -347,7 +357,49 @@ async fn billing_channel(
         ));
     }
     let data = payload.get("data").cloned().unwrap_or(Value::Null);
-    Ok(normalize(&data))
+    Ok(data)
+}
+
+/// 读一次 billing 的**原始 `data`**（不归一化），给 [`super::catalog`] 收窄
+/// 套餐池目录用。
+///
+/// ── 为什么不复用 [`billing_channel`] ──────────────────────────
+/// 那边返回的是**归一化**后的账号页形状（`wallets` / `plans` / `subscription`），
+/// 而目录收窄要的是「账单里点名了哪些模型」—— 那个字段在归一化时会被丢掉。
+/// 两条路各自需要的字段不同，共用一次往返却要各自解析，因此这里只把取数那一段
+/// 提出来（[`fetch_billing`]），归一化与原始读取各取所需。
+///
+/// 缺 JWT 时返回 `Err`（调用方因此**不收窄**，而不是把目录清空 —— 见
+/// `catalog` 的模块头）。
+pub(super) async fn billing_plans(
+    account: &Value,
+    proxy: Option<&ResolvedProxy>,
+) -> Result<Value, GatewayError> {
+    let text = |key: &str| {
+        account
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let jwt = text("jwt");
+    if jwt.is_empty() {
+        return Err(GatewayError::with_status(
+            401,
+            "该 ZCode 账号缺少套餐登录态（jwt），读不到账单模型范围",
+        ));
+    }
+    if account.get("provider").and_then(Value::as_str) != Some(site::PROVIDER_ID) {
+        return Err(GatewayError::with_status(400, "该账号不是 ZCode 账号"));
+    }
+    let device_mid = text("deviceMid");
+    fetch_billing(
+        &jwt,
+        Some(device_mid.as_str()).filter(|value| !value.is_empty()),
+        proxy,
+    )
+    .await
 }
 
 /// 上游 `data` → 账号页的统一形状。

@@ -311,10 +311,14 @@ pub async fn login_start(State(state): State<ServerState>, body: Bytes) -> Respo
     // 界面上两个地区是两张卡片（`zcode` / `zcode-intl`），点哪张就发哪个
     // provider id —— 那是权威。`edition` 是前端回显用的字段，若拿它定地区，
     // 两张卡片共用一个表单时就会串味（点了国际版却落了国内版账号，
-    // 而账号记录一旦落错家，转发会稳定打错域名）。因此这里由 kind 反查地区，
-    // 再把地区交给登录任务（任务表里的 edition 串只用做日志与回显）。
-    if let Some(region) = crate::server::core::providers::zcode::region::Region::from_kind(kind) {
-        let handle = match state.login().start_zcode_login(region) {
+    // 而账号记录一旦落错家，转发会稳定打错域名）。因此这里直接把 `kind`
+    // 交给登录任务（任务表里的 edition 串只用做日志与回显）。
+    if matches!(
+        kind,
+        crate::server::core::providers::ProviderKind::Zcode
+            | crate::server::core::providers::ProviderKind::ZcodeIntl
+    ) {
+        let handle = match state.login().start_zcode_login(kind) {
             Ok(handle) => handle,
             Err(error) => return management_error(400, error),
         };
@@ -335,7 +339,7 @@ pub async fn login_start(State(state): State<ServerState>, body: Bytes) -> Respo
             }
         };
         return ok_json(json!({ "state": task_state, "authUrl": auth_url,
-            "edition": task_edition, "provider": region.provider_id() }));
+            "edition": task_edition, "provider": crate::server::core::providers::kind_id(kind) }));
     }
     // Trae：**网页登录 + 本机回调监听**（授权地址由本进程现造，见
     // `core::login::trae`）。响应形状与另外几条登录链一致

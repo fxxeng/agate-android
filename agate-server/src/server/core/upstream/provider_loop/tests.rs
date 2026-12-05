@@ -1,5 +1,6 @@
 use super::*;
-use crate::server::core::providers::zcode::adapter::{ZCODE_ADAPTER, ZCODE_INTL_ADAPTER};
+use crate::server::core::providers::zcode::adapter::ZCODE_ADAPTER;
+use crate::server::core::providers::zcode_intl::adapter::ZCODE_ADAPTER as ZCODE_INTL_ADAPTER;
 use crate::server::core::upstream::usage::RequestTelemetry;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;

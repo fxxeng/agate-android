@@ -64,7 +64,7 @@ use crate::server::core::auth_http::send_raw;
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::errors::GatewayError;
 
-use super::region::Region;
+use super::site;
 
 /// 营销活动发现与领取回执（`marketing/touch` / `touch/action`）。
 ///
@@ -78,41 +78,31 @@ pub(crate) mod marketing;
 /// 不设的话一个挂住的领取请求能让定时任务转圈十分钟。
 const REQUEST_TIMEOUT_MS: u64 = 15_000;
 
-/// 客户端版本号。
+/// 客户端版本号（**两条链路共用一个**，对齐上游 3.6.2）。
 ///
-/// 上游拿它判「这个客户端够不够新」（`1004 ineligible` 就包含版本不达标），
-/// 活动也可能要求最低版本。参考实现把它做成配置项（`identity.appVersion`，
-/// 环境变量 `ZCODE_APP_VERSION` 可覆盖），默认值是 **ZCode 客户端当前版本**
-/// `3.14.0`。
+/// ── 为什么从「推理 3.16.2 / 活动 3.18.0」合成一个 4.0.0 ────────
+/// 2026-11 那版把两路刻意拆开，理由是实测：3.17.2 的每条**推理**都被
+/// `405 request has been blocked`（业务码 3012）拒收，回退 3.16.2 才恢复；
+/// 而活动发现（`billing/preview` / `marketing/touch`）有自己更高的门槛
+/// （3.16.3 拿到 0 条交付、3.17.1+ 才有），用 3.16.2 的症状是「活动明明在、
+/// 却一个套餐都探不到」。
+///
+/// 上游 3.6.2 已经把这两路**统一**到一个版本（`4.0.0`），并且不再用 3012 表达
+/// 「版本不被接受」—— 改成 `200` + `code: 0` + 空响应（见
+/// [`super::errors::version_refused`]）。也就是说旧版那个「3.17.2 必被 3012 拒」
+/// 的现象在 4.x 上游上已经换了一种表现方式，继续钉在 3.16.2 反而会让
+/// **活动发现**那一路永远探不到新活动（上游门槛随每期活动上移）。
+///
+/// 因此这里取上游的 `4.0.0`，并保留两条逃生口：
+///   · 设置页的「ZCode 客户端版本号」（`zcode_app_version()`，界面可改）；
+///   · `ZCODE_APP_VERSION` 环境变量（排障时临时试几个版本，不改代码不发版）。
+/// 真机上若 4.0.0 仍被拒，「版本被拒」那一档的文案会**带上当前版本号**，
+/// 用户照着改设置即可，不必等我们发版。
 ///
 /// ★ 别拿参考项目自己的版本号（它 `package.json` 里那个 `4.6.9`）—— 那个数字
-/// 冒充不了客户端，`app_version` 与 `X-ZCode-App-Version` 都会对不上，症状是
-/// 领取被判 `1004 ineligible`（而这看起来像「账号没资格」，极易误判）。
-/// 上游抬门槛时用户可以用环境变量覆盖，不必等发版。
-/// **推理请求**的客户端版本号（只进推理身份头，不再给活动发现用）。
-///
-/// ── 为什么它是 3.16.2，而活动发现另用 3.18.0 ──────────────────
-/// 这个值进**推理请求**的 `User-Agent: ZCode/{version}` 与
-/// `X-ZCode-App-Version` 头 —— 上游按「客户端形态」识别推理请求，实测
-/// 3.17.2 的每条推理都被 `405 request has been blocked`（业务码 3012）拒收，
-/// 回退 3.16.2 才恢复；因此**推理这一路不能跟官方版本走**。
-///
-/// 但活动发现（`billing/preview` / `marketing/touch`）是另一组接口，不受那条
-/// 推理风控约束，且有独立的最低版本门槛（见 [`ACTIVITY_APP_VERSION`]）。于是
-/// 两路刻意分开：把活动发现也用 3.16.2，症状就是「活动明明在、却一个套餐
-/// 都探不到」（上游静默返回空列表，不报错）——正是本次修复的根因之一。
-///
-/// 仍允许 `ZCODE_APP_VERSION` 覆盖推理值（上游再抬高推理门槛时不必发版）。
-const DEFAULT_APP_VERSION: &str = "3.16.2";
-
-/// **活动发现 / 领取接口**的客户端版本号。
-///
-/// 上游 v3.4.1 实测（2026-11-03）：每日赠送套餐改由 `marketing/touch` 下发后，
-/// 同一账号 `3.16.3` 拿到 0 条交付、`3.17.1` 与 `3.18.0` 各拿到 1 条；老
-/// `billing/preview` 链路只要 3.16.1+。取两边都够用的 `3.18.0`。
-/// 与推理值分开的理由见 [`DEFAULT_APP_VERSION`]。
-/// `ZCODE_ACTIVITY_APP_VERSION` 可覆盖（上游抬门槛时不必发版）。
-const ACTIVITY_APP_VERSION: &str = "3.18.0";
+/// 无法以客户端形态通过校验，症状是领取被判 `1004 ineligible`（看起来像
+/// 「账号没资格」，极易误判）。
+const DEFAULT_APP_VERSION: &str = "4.0.0";
 
 /// 探测与领取的路径（参考实现 `client.ts` 的常量）
 const PREVIEW_PATH: &str = "/api/v1/zcode-plan/billing/preview";
@@ -163,12 +153,11 @@ pub struct CaptchaConfig {
 /// **不弹验证码**，而不是弹一个初始化不出来的滑块（那种失败对用户来说
 /// 完全无法理解：滑块都没出现就被报「验证码组件不可用」）。
 pub async fn captcha_config(
-    region: Region,
     proxy: Option<&ResolvedProxy>,
 ) -> Result<Option<CaptchaConfig>, GatewayError> {
     let url = format!(
         "{}{CLIENT_CONFIGS_PATH}?app_version={}&platform={}",
-        region.zcode_origin(),
+        site::ZCODE_ORIGIN,
         urlencode(&app_version()),
         urlencode(platform())
     );
@@ -253,16 +242,24 @@ pub fn captcha_hint(config: &CaptchaConfig) -> String {
     }
 }
 
-/// 客户端版本号（`ZCODE_APP_VERSION` 可覆盖）
-/// 内置默认版本号（界面展示「留空 = 用这个」）。
+/// 客户端版本号（界面展示「留空 = 用这个」）。
 pub fn default_app_version() -> &'static str {
     DEFAULT_APP_VERSION
 }
 
+/// 客户端版本号（`ZCODE_APP_VERSION` 可覆盖）。
+///
+/// 优先级：配置项（界面可改）> 环境变量 > 内置默认。
+/// 配置项排在最前：桌面/安卓形态改不了进程环境，而「上游抬高版本门槛后
+/// 自救」必须有个能在界面上改的入口。
+///
+/// ── 与旧版的差别：不再有「活动发现专用版本」──────────────────
+/// 旧版另有一个 `activity_app_version()`（默认 3.18.0、不读配置项），理由见
+/// [`DEFAULT_APP_VERSION`] 那一段。上游 3.6.2 把两路统一了，因此本函数现在是
+/// **唯一**的版本号来源，`marketing` 子模块与领取链路都调它。
+/// 旧的环境变量 `ZCODE_ACTIVITY_APP_VERSION` **不再读**：留两个变量而其中一个
+/// 只对半条链路生效，用户改错一个会得到「改了没反应」的假象。
 pub fn app_version() -> String {
-    // 优先级：配置项（界面可改）> 环境变量 > 内置默认。
-    // 配置项排在最前：桌面/安卓形态改不了进程环境，而「上游抬高版本门槛后
-    // 自救」必须有个能在界面上改的入口。
     if let Some(value) = crate::server::config::zcode_app_version() {
         return value.to_string();
     }
@@ -271,22 +268,6 @@ pub fn app_version() -> String {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_APP_VERSION.to_string())
-}
-
-/// 活动发现 / 领取接口的客户端版本号（与推理的 [`app_version`] **刻意分开**）。
-///
-/// 优先级：环境变量 `ZCODE_ACTIVITY_APP_VERSION` > 内置 `3.18.0`。
-/// 这里**不读** `zcode_app_version()` 配置项：那个值是给推理链路躲 405 风控的
-/// （3.16.2），界面上改它是为了推理自救；若活动发现也跟着变，用户为推理填一个
-/// 低版本就会让套餐探测重新落入「静默空列表」。两件事互不干扰。
-///
-/// `pub(super)`：新建的 `marketing` 子模块与本节共用同一版本口径。
-pub(super) fn activity_app_version() -> String {
-    std::env::var("ZCODE_ACTIVITY_APP_VERSION")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| ACTIVITY_APP_VERSION.to_string())
 }
 
 /// 平台标识（参考实现的 `${process.platform}-${process.arch}`）。
@@ -531,16 +512,14 @@ pub fn outcome_hold(outcome: &ClaimOutcome) -> NextAttempt {
 /// 而那正是「谁漏了这一步」的信号，不该由本函数偷偷补一个随机值（现编的值
 /// 每次都不一样，风控看到的是「同一个账号天天换设备」）。
 pub async fn preview_billing(
-    region: Region,
     jwt: &str,
     device_mid: Option<&str>,
     proxy: Option<&ResolvedProxy>,
 ) -> Result<PreviewOutcome, GatewayError> {
     let url = format!(
         "{}{PREVIEW_PATH}?app_version={}&platform={}",
-        region.zcode_origin(),
-        // 活动发现用活动版本（3.18.0），不是推理的 3.16.2 —— 见常量说明。
-        urlencode(&activity_app_version()),
+        site::ZCODE_ORIGIN,
+        urlencode(&app_version()),
         urlencode(platform())
     );
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -624,14 +603,13 @@ pub struct Discovery {
 /// 认证与设备标识口径与单链路一致：jwt 为空时发匿名请求（上游允许匿名发现），
 /// `device_mid` 由调用方保证 UUID 形态。
 pub async fn discover(
-    region: Region,
     jwt: &str,
     device_mid: Option<&str>,
     proxy: Option<&ResolvedProxy>,
 ) -> Result<Discovery, GatewayError> {
     let (billing, marketing) = tokio::join!(
-        preview_billing(region, jwt, device_mid, proxy),
-        marketing::query(region, jwt, device_mid, proxy),
+        preview_billing(jwt, device_mid, proxy),
+        marketing::query(jwt, device_mid, proxy),
     );
     let mut plans: Vec<ClaimablePlan> = Vec::new();
     let mut deployed = false;
@@ -726,7 +704,6 @@ fn merge_plan_fields(existing: &mut ClaimablePlan, incoming: ClaimablePlan) {
 /// 收集起来返回（调用方记日志 + 透出到 `marketingError`），**不改领取结果** ——
 /// 套餐额度在 claim 那一步已经到账，回执只是消费活动按钮。见 `marketing::confirm`。
 pub async fn confirm_campaigns(
-    region: Region,
     jwt: &str,
     device_mid: Option<&str>,
     proxy: Option<&ResolvedProxy>,
@@ -734,7 +711,7 @@ pub async fn confirm_campaigns(
 ) -> Vec<String> {
     let mut errors = Vec::new();
     for campaign in campaign_ids {
-        if let Err(error) = marketing::confirm(region, jwt, device_mid, proxy, campaign).await {
+        if let Err(error) = marketing::confirm(jwt, device_mid, proxy, campaign).await {
             errors.push(error);
         }
     }
@@ -750,7 +727,6 @@ pub async fn confirm_campaigns(
 /// 上游明确拒绝（含验证码失败、已领过）一律走 `Ok(ClaimOutcome::Failed)` ——
 /// 那些是**业务结果**，调用方要靠 `failure` 决定下次何时再试。
 pub async fn claim(
-    region: Region,
     jwt: &str,
     plan_id: &str,
     captcha_verify_param: &str,
@@ -767,7 +743,7 @@ pub async fn claim(
             failure_ends_at: None,
         });
     }
-    let url = format!("{}{CLAIM_PATH}", region.zcode_origin());
+    let url = format!("{}{CLAIM_PATH}", site::ZCODE_ORIGIN);
     // 头顺序与客户端一致：Authorization → Content-Type → 验证码 → 版本 → 平台
     // → 设备标识。顺序本身不是协议要求，但保持与参考实现同序便于逐条比对。
     //
@@ -800,9 +776,8 @@ pub async fn claim(
             value.to_string(),
         ));
     }
-    // 领取走活动平面（billing/claim），与发现同口径用活动版本（3.18.0）；
-    // 推理身份头的 3.16.2 只服务 anthropic 端点，两者不可混用。
-    headers.push(("X-ZCode-App-Version".to_string(), activity_app_version()));
+    // 领取与推理共用同一个版本号（上游 3.6.2 已统一，见 [`DEFAULT_APP_VERSION`]）。
+    headers.push(("X-ZCode-App-Version".to_string(), app_version()));
     headers.push(("X-Platform".to_string(), platform().to_string()));
     if let Some(mid) = device_mid.map(str::trim).filter(|value| !value.is_empty()) {
         headers.push(("X-Device-Mid".to_string(), mid.to_string()));

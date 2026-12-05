@@ -130,6 +130,8 @@ pub mod tabbit_accounts;
 pub mod trae_accounts;
 pub mod workbuddy_import;
 pub mod zcode_accounts;
+/// 落 ZCode 账号的 provider 中立输入（两家共用这份存储层，见该模块头）。
+pub use zcode_accounts::ZcodeAccountInput;
 
 pub use store::{AccountStore, AccountStoreError};
 
@@ -289,7 +291,9 @@ pub(crate) fn is_accio_family(provider_id: &str) -> bool {
 /// 或改名时只改这里一处，而不是散在各文件里的 `id == "zcode"`
 /// （那种写法对国际版恒为假，是个不会报错的静默失配）。
 pub(crate) fn is_zcode_family(provider_id: &str) -> bool {
-    crate::server::core::providers::zcode::region::Region::from_provider_id(provider_id).is_some()
+    // 两家各读自己的 `site::PROVIDER_ID`（2026-12 分叉后不再有 `Region` 枚举）
+    provider_id == crate::server::core::providers::zcode::site::PROVIDER_ID
+        || provider_id == crate::server::core::providers::zcode_intl::site::PROVIDER_ID
 }
 
 /// 这个 provider 是不是 **Qoder 系**（`qoder` 中国版 / `qoder-intl` 国际版）。

@@ -1,11 +1,12 @@
-//! ZCode 的 `ProviderAdapter` 实现（无状态、OpenAI 兼容、按地区参数化）。
+//! ZCode **国内版**的 `ProviderAdapter` 实现（无状态、OpenAI 兼容）。
 //!
-//! ── 实现是**一套**，实例按地区给 ────────────────────────────
-//! `ZcodeAdapter` 持有一个 [`Region`]，两个静态实例（`ZCODE_ADAPTER` 国内版 /
-//! `ZCODE_INTL_ADAPTER` 国际版）由 `adapter_for` 按 kind 给出 —— 与
-//! `autoclaw::adapter` / `accio::adapter` 同一手法（两个地区是两个 provider、
-//! 同一份实现）。地区 → provider 的互查只在 `region.rs`，别处不要写
-//! `"zcode-intl"` 这类字面量。
+//! ── 分叉后：一份模块只服务一家 ──────────────────────────────
+//! 2026-12 起国内版（`zcode/`）与国际版（`zcode_intl/`）是两套独立模块，
+//! 各自有完整的 adapter，**不再**是「一份实现 + 两个按地区给的静态实例」。
+//! `adapter_for` 因此只把 `ProviderKind::Zcode` 指到 [`ZCODE_ADAPTER`]，
+//! `ZcodeIntl` 指到 `zcode_intl::adapter::ZCODE_ADAPTER`（两家各一份实例，名字相同）。
+//! 站点身份（provider id / 四个平面基址 / 环境变量前缀）只在 `site.rs`，
+//! 别处不要写 `"zcode"` 这类字面量。
 //!
 //! ── 上游协议 ────────────────────────────────────────────────
 //! 推理走 **OpenAI 兼容**端点：`POST {openai_base}/chat/completions`，
@@ -42,51 +43,45 @@ use crate::server::errors::GatewayError;
 use super::super::adapter::{
     ChatRequestPlan, ModelRefreshOutcome, ProviderAdapter, ReasoningPatch, UpstreamErrorClass,
 };
-use super::super::content_block;
 use super::super::ProviderKind;
 use super::models;
-use super::region::Region;
+use super::site;
 
-/// ZCode 适配器（无状态；地区是唯一的状态，构造期固定）
-pub struct ZcodeAdapter {
-    /// 本实例服务的地区
-    region: Region,
-}
+/// ZCode **国内版**适配器（无状态：所有差异都在 `site.rs` 的常量里）
+pub struct ZcodeAdapter;
 
 /// 国内版实例（`adapter_for` 返回它的引用）
-pub static ZCODE_ADAPTER: ZcodeAdapter = ZcodeAdapter { region: Region::Cn };
-
-/// 国际版实例
-pub static ZCODE_INTL_ADAPTER: ZcodeAdapter = ZcodeAdapter {
-    region: Region::Intl,
-};
+pub static ZCODE_ADAPTER: ZcodeAdapter = ZcodeAdapter;
 
 impl ZcodeAdapter {
-    /// 本实例的地区（供 `adapter_for` 之外的调用点自查，例如领取任务的选路）
-    pub fn region(&self) -> Region {
-        self.region
-    }
-
-    /// 推理基址（`ZCODE_OPENAI_BASE_URL` / `ZCODE_INTL_OPENAI_BASE_URL` 可覆盖）。
+    /// 推理基址（`ZCODE_OPENAI_BASE_URL` 可覆盖）。
     ///
     /// 留覆盖口子是因为上游域名会变（智谱历史上换过编码套餐的域名），
     /// 而发版节奏跟不上域名变更时，用户至少能自己改环境变量救急 ——
     /// 与 autoclaw / raccoon 两家的 `env_override` 同一取舍。
     fn openai_base_url(&self) -> String {
-        self.region
-            .env_override("OPENAI_BASE_URL")
-            .unwrap_or_else(|| self.region.openai_base_url().to_string())
+        site::env_override("OPENAI_BASE_URL").unwrap_or_else(|| site::OPENAI_BASE_URL.to_string())
     }
 }
 
 impl ProviderAdapter for ZcodeAdapter {
     fn kind(&self) -> ProviderKind {
-        self.region.kind()
+        site::KIND
     }
 
-    /// 本家的模型清单（静态表，两地共用一份，见 `models.rs` 的模块头）
+    /// 本家的模型清单：远程官方目录优先，没有缓存时回落静态表。
+    ///
+    /// 远程目录按「套餐通道」分开缓存（两条通道可用模型不同，见 `catalog` 的
+    /// 模块头）。`list_models` 是**同步**函数、也没有账号上下文，因此它只能读
+    /// 缓存 —— 真正的拉取在 [`Self::refresh_models`] 里（界面上的「获取模型」
+    /// 按钮走那条路）。
+    ///
+    /// 回落静态表不是降级而是设计：上游没下发 / 拉取失败时，静态表仍然给出一份
+    /// 可用的清单（旧行为逐字保留）。
     fn list_models(&self) -> Vec<Value> {
-        models::list(self.region)
+        super::catalog::cached(super::PLAN_CODING)
+            .filter(|models| !models.is_empty())
+            .unwrap_or_else(models::list)
     }
 
     /// 映射上绑定的思考等级作为**默认档**注入（客户端自己点名了就让位）。
@@ -209,7 +204,7 @@ impl ProviderAdapter for ZcodeAdapter {
         client_headers: &HeaderMap,
     ) -> Result<ChatRequestPlan, GatewayError> {
         if super::plan_of(account) == super::PLAN_START {
-            return super::plan::build_request(self.region, account, body, client_headers);
+            return super::plan::build_request(account, body, client_headers);
         }
         let token = account
             .get("auth")
@@ -248,7 +243,7 @@ impl ProviderAdapter for ZcodeAdapter {
         Ok(ChatRequestPlan::chat(
             // 端点映射：上游经 `agent/configs` 下发的 from→to 表（fail-open，
             // 没快照/没命中时原样放行，见 `endpoint_mapping` 的模块头）
-            super::endpoint_mapping::apply(self.region, &url),
+            super::endpoint_mapping::apply(&url),
             headers,
             outgoing,
         ))
@@ -267,92 +262,22 @@ impl ProviderAdapter for ZcodeAdapter {
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
     }
 
-    /// 上游错误分类。
+    /// 上游错误分类（码表与处置顺序全在 [`super::errors`]，这里只做两件接线）。
     ///
-    ///   - `401` → TokenExpired（编排层会刷新后同账号重试一次；本家当前的
-    ///     `refresh_access_token` 会如实报错，见模块头）
-    ///   - `429` → QuotaLimited（编码套餐是「5 小时 + 每周」双窗口限额，
-    ///     上游不给结构化的恢复时间，`reset_at` 给 None 让冷却走兜底时长。
-    ///     「套餐已到期」也是这条 —— 上游用 429 表达它，而**换通道**
-    ///     （账号设置里的「使用套餐」）才是出路，见 `plan` 的模块头）
-    ///   - 业务码 `1005` → QuotaLimited / 429（活动套餐可用 HTTP 200 返回
-    ///     exceed quota limit；不猜测额度恢复时间）
-    ///   - 其余 → 交给共用的内容拦截判定（`content_block`），
-    ///     与其余各家同一口径 —— 编码套餐同样会有内容策略拦截
-    ///
-    /// ── 文案的取值链为什么要多一段 `error.message` ──────────────
-    /// 活动套餐通道说 Anthropic 协议，它的错误体是
-    /// `{"type":"error","error":{"type":"...","message":"..."}}` —— 顶层没有
-    /// `message`/`msg`。不多认这一段，那条通道上所有错误都会退化成
-    /// 「上游错误」，用户看不到「套餐已到期」「人机验证」这类关键原文。
-    /// 少数业务码（3007 人机验证 / 3012 身份块 / 3001 参数）再补一句可执行的
-    /// 提示（[`super::plan::code_hint`]）—— 分类动作不变，只是把「为什么」说清。
+    ///   1. **3007 记进令牌池**：它是「验证码令牌被拒」的信号，界面据此把库存
+    ///      立刻补齐（见 `captcha` 的模块头）。同时它是「推理免码」这件事的
+    ///      **唯一证伪手段** —— 上游哪天把 `skip_model_request` 收回去，我们手上
+    ///      不会有别的信号，所以让它当场把结论翻回「要码」，免码路线的代价就被
+    ///      钉在最多一次 3007 往返（见 `captcha::note_challenge_and_require_token`）。
+    ///   2. **分类**：交给 [`super::errors::classify`]，它按上游 3.6.2 的码表
+    ///      决定处置（风控 / 人机验证 / 凭证 / 内容 / 并发 / 套餐权限 / 额度 /
+    ///      版本被拒），并带上当前用的客户端版本号 —— 只有「版本被拒」那一档
+    ///      用它拼文案。
     fn classify_error(&self, status: u16, error_body: &Value) -> UpstreamErrorClass {
-        let raw = error_body
-            .get("message")
-            .or_else(|| error_body.get("msg"))
-            .or_else(|| {
-                error_body
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-            })
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            // 上游的 401 是**空体**（实测：`Content-Length: 0`），而这正是
-            // 活动套餐通道上最常见的一种失败（套餐 JWT 用坏了）—— 照旧给
-            // 「上游错误」四个字，用户只会看到「上游返回 401: 上游错误」，
-            // 完全不知道下一步该做什么。这一档因此按状态码给一句可执行的话。
-            .unwrap_or_else(|| {
-                if status == 401 {
-                    "凭证被上游拒绝（套餐池通道认套餐 JWT、编码套餐认访问令牌）：\
-                     请在「账号」页重新登录该账号"
-                } else {
-                    "上游错误"
-                }
-            });
-        let code = error_body.get("code").and_then(Value::as_i64);
-        // 3007 是「验证码令牌被拒」的信号：既回给用户（见 `plan::code_hint`），
-        // 也记进令牌池 —— 界面据此把库存立刻补齐（见 `captcha` 的模块头）。
-        //
-        // 同时它是「推理免码」这件事的**唯一证伪手段**：上游哪天把
-        // `skip_model_request` 收回去、或压根不认这个开关，我们手上不会有别的
-        // 信号。所以让它当场把结论翻回「要码」，免码路线的代价就被钉在
-        // 最多一次 3007 往返（见 `captcha::note_challenge_and_require_token`）。
-        if code == Some(3007) {
+        if super::errors::is_captcha_challenge(error_body) {
             super::captcha::note_challenge_and_require_token();
         }
-        // 提示的两条来路：业务码表（`code_hint`）优先；限额档再按**错误原文**
-        // 补池子错位的引导（429「余额不足/无可用资源包」通常不是账号没钱，
-        // 而是额度记在另一个池子里，见 `plan::quota_hint` 与 issue #232）。
-        let hint = match code.and_then(super::plan::code_hint) {
-            Some(hint) => Some(hint),
-            None if status == 429 || code == Some(1005) => super::plan::quota_hint(&raw),
-            None => None,
-        };
-        let message = match hint {
-            Some(hint) => format!("上游返回 {status}: {raw}（{hint}）"),
-            None => format!("上游返回 {status}: {raw}"),
-        };
-        if status == 401 {
-            return UpstreamErrorClass::TokenExpired { message };
-        }
-        if status == 429 || code == Some(1005) {
-            return UpstreamErrorClass::QuotaLimited {
-                reset_at: None,
-                message,
-                upstream_code: code,
-                status: 429,
-            };
-        }
-        // 被响应头检查拒绝的 2xx JSON 必须产生失败状态；保留原始 HTTP
-        // 状态在 message 中，未知业务码不猜测为凭证失效或额度用尽。
-        let status = if (200..300).contains(&status) {
-            502
-        } else {
-            status
-        };
-        content_block::classify_or_fatal(status, error_body, message, code)
+        super::errors::classify(status, error_body, Some(&super::claim::app_version()))
     }
 
     /// 取可用令牌：只读账号会话里的 `accessToken`，**不续期**（见模块头）。
@@ -363,7 +288,7 @@ impl ProviderAdapter for ZcodeAdapter {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String, GatewayError>> + Send + 'a>,
     > {
-        Box::pin(async move { session_access_token(store, self.region, account_id) })
+        Box::pin(async move { session_access_token(store, account_id) })
     }
 
     /// 401 后的强制刷新：本家尚未实现续期，如实报错让用户重新登录。
@@ -385,16 +310,48 @@ impl ProviderAdapter for ZcodeAdapter {
         })
     }
 
-    /// 本家没有远程模型目录（静态表，见 `models.rs`）：如实回答「没刷」，
-    /// 不假装刷了一次。`supports_model_refresh()` 因此保持默认 false，
-    /// 界面上不会给这家渲染「刷新模型清单」按钮。
+    /// 拉取官方模型目录（`catalog::refresh`，对齐上游 3.6.2）。
+    ///
+    /// `account_id` 为空时取本地区组内的当前账号（与 `session_access_token`
+    /// 同一口径：非空 = 用户点名的账号，取不到就报错而不是回落队首）。
+    /// 拉取失败时**保留静态表**（`catalog` 的模块头），因此这里把失败如实报给
+    /// 用户（界面显示原因），而不是静默假装刷成功。
     fn refresh_models<'a>(
         &'a self,
-        _store: &'a AccountStore,
-        _account_id: &'a str,
-        _force: bool,
+        store: &'a AccountStore,
+        account_id: &'a str,
+        force: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ModelRefreshOutcome> + Send + 'a>> {
-        Box::pin(async move { ModelRefreshOutcome::unchanged() })
+        Box::pin(async move {
+            let session = if account_id.trim().is_empty() {
+                store
+                    .current_entry_for_provider(site::PROVIDER_ID)
+                    .map(|entry| entry.session)
+            } else {
+                store.get_session_by_id(account_id).map(|entry| entry.session)
+            };
+            let Some(session) = session else {
+                // 没有账号就不是失败：这家还从没被添加过，界面不必显示红字
+                return ModelRefreshOutcome::unchanged();
+            };
+            let proxy = crate::server::core::proxies::session_proxy(&session);
+            match super::catalog::refresh(&session, proxy.as_ref(), force).await {
+                Ok(0) => {
+                    // 上游成功返回但一条都没有：按「没刷」收，静态表仍然在
+                    ModelRefreshOutcome::unchanged()
+                }
+                Ok(count) => ModelRefreshOutcome::refreshed(count),
+                Err(error) => ModelRefreshOutcome::failed(error.message),
+            }
+        })
+    }
+
+    /// 本家**有**远程模型目录（`client/configs` 指向的官方 CDN / 国际版公开仓库）。
+    ///
+    /// 这条声明原先是 `false`，理由是「上游没有列模型的公开接口」—— 那个前提在
+    /// 3.6.x 被推翻了，见 `catalog` 的模块头。
+    fn supports_model_refresh(&self) -> bool {
+        true
     }
 
     /// 编码套餐的网关会回自己的内部模型名，需要把 SSE 帧里的 `model` 改回
@@ -429,17 +386,13 @@ impl ProviderAdapter for ZcodeAdapter {
 /// `account_id` 为空时取本地区组内的当前账号（与 raccoon 的
 /// `snapshot_for` 口径一致：非空 = 用户在界面上点名的那条账号，取不到就报错
 /// 而不是回落到队首 —— 那会把「点名的账号坏了」变成「静默用了别人的额度」）。
-fn session_access_token(
-    store: &AccountStore,
-    region: Region,
-    account_id: &str,
-) -> Result<String, GatewayError> {
+fn session_access_token(store: &AccountStore, account_id: &str) -> Result<String, GatewayError> {
     // 两个查询返回的是**两个不同的类型**（`CurrentEntry` / `SessionById`），
     // 它们都带一个 `session` 字段 —— 这里只取那一个字段，避免为一个取值
     // 动作引入第三种包装类型。
     let session = if account_id.trim().is_empty() {
         store
-            .current_entry_for_provider(region.provider_id())
+            .current_entry_for_provider(site::PROVIDER_ID)
             .map(|entry| entry.session)
     } else {
         store

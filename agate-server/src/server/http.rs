@@ -828,6 +828,24 @@ pub fn panel_router(state: ServerState) -> Router {
             get(api::zcode_captcha_pool::get_captcha_pool)
                 .put(api::zcode_captcha_pool::put_captcha_pool),
         )
+        // ── 领取验证 broker 的界面侧 ──
+        // 与上面两条令牌池**不是一回事**：这条是「某一次领取挂起等验证」的一次性
+        // 任务，界面按 pollMs 心跳领走、跑完 SDK 回传，结果只交给等它的那次领取
+        // （判据见 `core::providers::zcode::claim_verification` 的模块头）。
+        // 挂 protected：它交出任务（含 accountId / planId）并接受回传的验证凭据，
+        // 免鉴权等于让任何能连到本机端口的人替用户完成领取。
+        .route(
+            "/api/zcode/claim-verification",
+            get(api::zcode_claim_verification::get_capabilities),
+        )
+        .route(
+            "/api/zcode/claim-verification/poll",
+            post(api::zcode_claim_verification::poll),
+        )
+        .route(
+            "/api/zcode/claim-verification/complete",
+            post(api::zcode_claim_verification::complete),
+        )
         // ── 系统提示词与内容拦截降级 ──
         // 与 /api/sanitize 同为「出站内容处理」的开关，但形状不同（枚举 + 文件
         // 路径 + 一个运行期状态要一起返回），所以单独一条端点，见 api::prompt

@@ -32,8 +32,6 @@
 
 use serde_json::{json, Value};
 
-use super::region::Region;
-
 /// 一个模型的静态规格。
 ///
 /// ── 为什么只有三个字段（2026-10 收窄）─────────────────────────
@@ -208,10 +206,11 @@ const CATALOG_EXTRAS: &[Extra] = &[
 /// （见 `zcode::reasoning`）—— 那是「别让 max_tokens 超过上游能返的量」的安全
 /// 兜底，与对下游声明什么无关；保守值的代价只是截顶更早，方向安全。
 ///
-/// `region` 当前**不影响**返回值（两地清单相同，见模块头），参数保留是为了
-/// 让调用点写成 `models::list(region)` —— 将来若真出现地区差异（例如某地上了
-/// 独家模型），改这一处即可，不必回头改所有调用点。
-pub fn list(_region: Region) -> Vec<Value> {
+/// 本模块的静态清单（**国内版**）。
+///
+/// 国际版是 `zcode_intl::models` 自己的一份 —— 上游两地的 `models.rs` 语义
+/// 差异 489 行（近乎两份不同目录），因此不再共用一张表。
+pub fn list() -> Vec<Value> {
     MODELS
         .iter()
         .map(|spec| {
@@ -260,6 +259,27 @@ fn append_catalog_extras(item: &mut Value, extra: &Extra) {
         "reasoningDefaultLevel".to_string(),
         Value::String(extra.default_level.to_string()),
     );
+}
+
+/// 静态表里这个模型的条目（**远程目录的底**，见 `catalog.rs`）。
+///
+/// 远程目录拉到上游配置后以这条为底再叠规格：保住我们自己对思考档位与
+/// `supportsToolCall` 的声明，上游没给规格的模型因此不会退化成一张白纸。
+/// 大小写不敏感；不认识给 `None`（调用方自己起一条最小条目）。
+pub fn static_item(model: &str) -> Option<Value> {
+    let spec = find(model)?;
+    let mut item = json!({
+        "id": spec.id,
+        "name": spec.name,
+        "supportsToolCall": true,
+    });
+    if let Some(reasoning) = spec.reasoning {
+        item["supportsReasoning"] = Value::Bool(reasoning);
+    }
+    if let Some(extra) = CATALOG_EXTRAS.iter().find(|extra| extra.id == spec.id) {
+        append_catalog_extras(&mut item, extra);
+    }
+    Some(item)
 }
 
 /// 这个模型名是不是本家认识的（**广告视图**的判据，见 `adapter` 的 `list_models`）。

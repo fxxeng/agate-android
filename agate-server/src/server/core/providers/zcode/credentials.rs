@@ -26,13 +26,11 @@
 
 use serde_json::Value;
 
-use super::region::Region;
+use super::site;
 
 /// 一次 ZCode 登录（或粘贴凭证）得到的全部凭证
 #[derive(Clone, Debug)]
 pub struct ZcodeCredentials {
-    /// 这份凭证属于哪个地区（推理平面与账号 id 前缀都由它决定）
-    pub region: Region,
     /// 推理平面访问令牌（打 `{openai_base}/chat/completions`）
     pub access_token: String,
     /// ZCode 套餐令牌（打 `zcode.z.ai` 的领取接口；可能是空的 —— 见下）
@@ -50,18 +48,18 @@ impl ZcodeCredentials {
     /// 有邮箱时上游会把它放进 user 对象，但参考实现没有稳定取到，不猜。
     pub fn display_name(&self) -> String {
         if self.user_id.trim().is_empty() {
-            format!("ZCode {}", self.region.label())
+            format!("ZCode {}", site::LABEL)
         } else {
-            format!("ZCode {} · {}", self.region.label(), self.user_id.trim())
+            format!("ZCode {} · {}", site::LABEL, self.user_id.trim())
         }
     }
 
     /// 账号记录 id（`accounts.json` 主键）。
     ///
-    /// 前缀由地区给出（`zcode-user-` / `zcode-intl-user-`），于是两地的记录
-    /// 天然不相交 —— 同一个人在两套系统里的 user_id 可能相同，
-    /// 撞 id 会让存储层的保护拒绝写入，而「两地账号并存」正是两个 provider
-    /// 建模的意义之一（与 AutoClaw 国际版同一处置，见 `region.rs`）。
+    /// 前缀由 [`site::ACCOUNT_ID_PREFIX`] 给出（`zcode-user-` /
+    /// `zcode-intl-user-`），于是两地的记录天然不相交 —— 同一个人在两套系统里的
+    /// user_id 可能相同，撞 id 会让存储层的保护拒绝写入，而「两地账号并存」正是
+    /// 两个 provider 建模的意义之一（与 AutoClaw 国际版同一处置）。
     ///
     /// `user_id` 为空时回落到固定串：OAuth 理论上总会给 user_id，
     /// 但真为空时用固定串至少能落一条可用记录，而不是生成一个空 id
@@ -72,7 +70,7 @@ impl ZcodeCredentials {
         } else {
             self.user_id.trim()
         };
-        format!("{}{}", self.region.account_id_prefix(), suffix)
+        format!("{}{}", site::ACCOUNT_ID_PREFIX, suffix)
     }
 
     /// 这份凭证够不够用来**转发**（推理只需要访问令牌）
