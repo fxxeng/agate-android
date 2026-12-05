@@ -328,7 +328,9 @@ impl ProviderAdapter for ZcodeAdapter {
                     .current_entry_for_provider(site::PROVIDER_ID)
                     .map(|entry| entry.session)
             } else {
-                store.get_session_by_id(account_id).map(|entry| entry.session)
+                store
+                    .get_session_by_id(account_id)
+                    .map(|entry| entry.session)
             };
             let Some(session) = session else {
                 // 没有账号就不是失败：这家还从没被添加过，界面不必显示红字

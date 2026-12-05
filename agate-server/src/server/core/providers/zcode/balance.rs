@@ -136,7 +136,10 @@ pub(super) async fn query_usage(
         .zcode_account_record(account_id)
         .ok_or_else(|| GatewayError::with_status(404, "找不到该 ZCode 账号".to_string()))?;
     if record.get("provider").and_then(Value::as_str) != Some(site::PROVIDER_ID) {
-        return Err(GatewayError::with_status(400, "该账号不是 ZCode 账号".to_string()));
+        return Err(GatewayError::with_status(
+            400,
+            "该账号不是 ZCode 账号".to_string(),
+        ));
     }
     let text = |key: &str| {
         record

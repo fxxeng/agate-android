@@ -205,10 +205,7 @@ fn start_plan_accounts(state: &ServerState, pool: Pool) -> (usize, Option<String
 
 /// GET /api/zcode/captcha?provider=zcode|zcode-intl —— 池子概况
 /// （库存 / 寿命 / 计数 / 是否该补货）。缺 `provider` 按国内版收。
-pub async fn get_captcha(
-    State(state): State<ServerState>,
-    RawQuery(query): RawQuery,
-) -> Response {
+pub async fn get_captcha(State(state): State<ServerState>, RawQuery(query): RawQuery) -> Response {
     let provider = query_param(query.as_deref().unwrap_or(""), "provider")
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_PROVIDER.to_string());

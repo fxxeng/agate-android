@@ -26,10 +26,10 @@
 //! ── 硬约束 ──────────────────────────────────────────────────
 //! release 是 `panic=abort`：本文件零 unwrap/expect/panic，取值一律走 Option 链。
 
+use chrono::TimeZone;
 use serde_json::Value;
 
 use super::super::adapter::UpstreamErrorClass;
-use super::super::content_block;
 
 /// 上游业务码的取值链（上游 3.6.2 逐字）。
 ///
@@ -95,9 +95,9 @@ pub(super) fn is_risk_rejection(status: u16, body: &Value) -> bool {
         Some(code) => code == 3012,
         None => {
             matches!(status, 403 | 405)
-                && message(body).to_ascii_lowercase().contains(
-                    "request has been blocked due to unusual activity",
-                )
+                && message(body)
+                    .to_ascii_lowercase()
+                    .contains("request has been blocked due to unusual activity")
         }
     }
 }
@@ -113,20 +113,14 @@ pub(super) fn is_captcha_challenge(body: &Value) -> bool {
 /// 会让账号被冷却、用户看到「额度用完」。因此这一组按 `Fatal` + 429 透出，
 /// 文案里明确写「不是额度用完」。
 fn is_temporary(body: &Value) -> bool {
-    matches!(
-        upstream_code(body),
-        Some(1302 | 1305 | 3008 | 3009 | 3010)
-    )
+    matches!(upstream_code(body), Some(1302 | 1305 | 3008 | 3009 | 3010))
 }
 
 /// 上游说「套餐/权限受限」的那几档（1309 / 1311 / 1313 / 1314 / 1315）。
 ///
 /// 同样是 429，但语义是「这个账号用不了这个模型」而不是「额度花完了」。
 fn is_plan_restricted(body: &Value) -> bool {
-    matches!(
-        upstream_code(body),
-        Some(1309 | 1311 | 1313 | 1314 | 1315)
-    )
+    matches!(upstream_code(body), Some(1309 | 1311 | 1313 | 1314 | 1315))
 }
 
 /// 上游说「额度真的用完」的那几档（1005 / 1113 / 1308 / 1310）。
@@ -164,9 +158,18 @@ pub(super) fn version_refused(status: u16, body: &Value) -> bool {
     if body["success"] == false || upstream_code(body) != Some(0) || !message(body).is_empty() {
         return false;
     }
-    !["data", "error", "content", "choices", "result", "usage", "parts", "candidates"]
-        .iter()
-        .any(|key| map.get(*key).is_some_and(|value| !value.is_null()))
+    ![
+        "data",
+        "error",
+        "content",
+        "choices",
+        "result",
+        "usage",
+        "parts",
+        "candidates",
+    ]
+    .iter()
+    .any(|key| map.get(*key).is_some_and(|value| !value.is_null()))
 }
 
 /// 「版本被拒」那句可执行的提示（带当前用的版本号，让用户知道该往哪调）
@@ -208,7 +211,9 @@ pub(super) fn reset_at(body: &Value) -> Option<i64> {
         }
     });
     if let Some(at) = explicit.filter(|at| {
-        *at > now && *at <= (1_i64 << 53) - 1 && chrono::DateTime::from_timestamp_millis(*at).is_some()
+        *at > now
+            && *at <= (1_i64 << 53) - 1
+            && chrono::DateTime::from_timestamp_millis(*at).is_some()
     }) {
         return Some(at);
     }
@@ -252,11 +257,7 @@ pub(super) fn reset_at(body: &Value) -> Option<i64> {
 ///   11. 其余 → `Fatal`
 ///
 /// `version` 是当前请求用的客户端版本号，只在「版本被拒」那一档进文案。
-pub(super) fn classify(
-    status: u16,
-    body: &Value,
-    version: Option<&str>,
-) -> UpstreamErrorClass {
+pub(super) fn classify(status: u16, body: &Value, version: Option<&str>) -> UpstreamErrorClass {
     let code = upstream_code(body);
     let raw = message(body);
     // 被响应头检查拒掉的 2xx JSON 必须产生失败状态（上游成功状态不能透给客户端）
@@ -274,12 +275,17 @@ pub(super) fn classify(
     if is_risk_rejection(status, body) {
         return fatal(
             failed,
-            "ZCode 上游风控拒绝（3012），不是额度耗尽；已停止本次重试，请到官方客户端核对".to_string(),
+            "ZCode 上游风控拒绝（3012），不是额度耗尽；已停止本次重试，请到官方客户端核对"
+                .to_string(),
         );
     }
     if is_captcha_challenge(body) {
         return fatal(
-            if status == 429 || status < 400 { 428 } else { failed },
+            if status == 429 || status < 400 {
+                428
+            } else {
+                failed
+            },
             "ZCode 上游要求新的官方人机验证（3007）；这不是账号失效或额度不足，\
              请在打开着的界面里完成验证后重试"
                 .to_string(),
@@ -295,7 +301,8 @@ pub(super) fn classify(
     if code == Some(3001) {
         return fatal(
             failed,
-            "ZCode 上游参数校验失败（3001），请核对设备标识与请求格式；常见成因是设备标识缺失".to_string(),
+            "ZCode 上游参数校验失败（3001），请核对设备标识与请求格式；常见成因是设备标识缺失"
+                .to_string(),
         );
     }
     if is_content_blocked(body) {
@@ -405,7 +412,11 @@ mod vectors {
 
     #[test]
     fn risk_rejection_is_fatal_not_quota() {
-        let class = classify(405, &json!({"code": 3012, "msg": "request has been blocked"}), None);
+        let class = classify(
+            405,
+            &json!({"code": 3012, "msg": "request has been blocked"}),
+            None,
+        );
         assert_eq!("fatal", kind(&class), "风控不是额度用完，账号不该被冷却");
         // 没有业务码时只认上游明确的风控原文
         let vague = classify(405, &json!({"msg": "method not allowed"}), None);
@@ -417,14 +428,21 @@ mod vectors {
         );
         assert_eq!("fatal", kind(&explicit));
         assert!(
-            is_risk_rejection(403, &json!({"msg": "Request has been blocked due to unusual activity"})),
+            is_risk_rejection(
+                403,
+                &json!({"msg": "Request has been blocked due to unusual activity"})
+            ),
             "上游原文命中即算风控"
         );
     }
 
     #[test]
     fn captcha_challenge_is_428_and_not_token_expiry() {
-        let class = classify(400, &json!({"code": 3007, "msg": "captcha verify failed"}), None);
+        let class = classify(
+            400,
+            &json!({"code": 3007, "msg": "captcha verify failed"}),
+            None,
+        );
         match class {
             UpstreamErrorClass::Fatal { status, .. } => {
                 assert_eq!(428, status, "要用户去界面过码，428 比 400 更贴近语义")
@@ -495,7 +513,9 @@ mod vectors {
         assert!(!version_refused(404, &empty));
         let class = classify(200, &empty, Some("4.0.0"));
         match class {
-            UpstreamErrorClass::Fatal { status, message, .. } => {
+            UpstreamErrorClass::Fatal {
+                status, message, ..
+            } => {
                 assert_eq!(400, status);
                 assert!(message.contains("4.0.0"), "文案要带上当前版本号：{message}");
             }
@@ -512,7 +532,11 @@ mod vectors {
         );
         assert_eq!(
             "content",
-            kind(&classify(400, &json!({"msg": "blocked by security policy"}), None))
+            kind(&classify(
+                400,
+                &json!({"msg": "blocked by security policy"}),
+                None
+            ))
         );
     }
 

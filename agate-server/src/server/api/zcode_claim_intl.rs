@@ -233,12 +233,8 @@ pub async fn preview(state: &ServerState, account_id: &str) -> axum::response::R
         Err((status, message)) => return management_error(status, message),
     };
     let proxy = account_proxy(state, account_id);
-    let discovery = claim::discover(
-        &target.jwt,
-        target.device_mid.as_deref(),
-        proxy.as_ref(),
-    )
-    .await;
+    let discovery =
+        claim::discover(&target.jwt, target.device_mid.as_deref(), proxy.as_ref()).await;
     // 五个字段：探测到的套餐、接口是否在线、这次有没有补报激活事件，以及两条
     // 发现链路各自的错误（`activated` / `activationError` 语义见 `report_activation`）。
     let (mut discovery, activated, activation_error) = match discovery {
@@ -249,13 +245,7 @@ pub async fn preview(state: &ServerState, account_id: &str) -> axum::response::R
         // 资格由激活事件发放，而本家不跑官方客户端，那一步不会自动发生）。
         Ok(d) => {
             let (activated, activation_error) = report_activation(&target, proxy.as_ref()).await;
-            match claim::discover(
-                &target.jwt,
-                target.device_mid.as_deref(),
-                proxy.as_ref(),
-            )
-            .await
-            {
+            match claim::discover(&target.jwt, target.device_mid.as_deref(), proxy.as_ref()).await {
                 Ok(again) => {
                     if !again.plans.is_empty() {
                         logging::verbose(
@@ -398,13 +388,7 @@ pub async fn claim_plan(
     let mut campaign_ids: Vec<String> = Vec::new();
     let plan_id = if requested_plan_id.is_empty() {
         // 没点名就探测一次，取优先级最高的那个
-        match claim::discover(
-            &target.jwt,
-            target.device_mid.as_deref(),
-            proxy.as_ref(),
-        )
-        .await
-        {
+        match claim::discover(&target.jwt, target.device_mid.as_deref(), proxy.as_ref()).await {
             Ok(discovery) => match claim::pick_target(&discovery.plans, "") {
                 Some(plan) => {
                     campaign_ids = plan.marketing_campaign_ids.clone();
@@ -427,12 +411,8 @@ pub async fn claim_plan(
     } else {
         // 点名领取：也做一次只取的发现，把 campaign id 捞出来用于回执；失败就
         // 跳过回执（套餐额度仍由 claim 决定），不让额外一趟拖累主流程。
-        if let Ok(discovery) = claim::discover(
-            &target.jwt,
-            target.device_mid.as_deref(),
-            proxy.as_ref(),
-        )
-        .await
+        if let Ok(discovery) =
+            claim::discover(&target.jwt, target.device_mid.as_deref(), proxy.as_ref()).await
         {
             if let Some(plan) = discovery
                 .plans

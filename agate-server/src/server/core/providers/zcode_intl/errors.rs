@@ -98,9 +98,9 @@ pub(super) fn is_risk_rejection(status: u16, body: &Value) -> bool {
         Some(code) => code == 3012,
         None => {
             matches!(status, 403 | 405)
-                && message(body).to_ascii_lowercase().contains(
-                    "request has been blocked due to unusual activity",
-                )
+                && message(body)
+                    .to_ascii_lowercase()
+                    .contains("request has been blocked due to unusual activity")
         }
     }
 }
@@ -158,9 +158,18 @@ pub(super) fn version_refused(status: u16, body: &Value) -> bool {
     if body["success"] == false || upstream_code(body) != Some(0) || !message(body).is_empty() {
         return false;
     }
-    !["data", "error", "content", "choices", "result", "usage", "parts", "candidates"]
-        .iter()
-        .any(|key| map.get(*key).is_some_and(|value| !value.is_null()))
+    ![
+        "data",
+        "error",
+        "content",
+        "choices",
+        "result",
+        "usage",
+        "parts",
+        "candidates",
+    ]
+    .iter()
+    .any(|key| map.get(*key).is_some_and(|value| !value.is_null()))
 }
 
 /// 「版本被拒」那句可执行的提示（带当前用的版本号，让用户知道该往哪调）
@@ -210,11 +219,7 @@ pub(super) fn reset_at(body: &Value) -> Option<i64> {
 /// 上游错误 → 本项目的分类（`UpstreamErrorClass`）。处置顺序见模块头。
 ///
 /// `version` 是当前请求用的客户端版本号，只在「版本被拒」那一档进文案。
-pub(super) fn classify(
-    status: u16,
-    body: &Value,
-    version: Option<&str>,
-) -> UpstreamErrorClass {
+pub(super) fn classify(status: u16, body: &Value, version: Option<&str>) -> UpstreamErrorClass {
     let code = upstream_code(body);
     let raw = message(body);
     // 被响应头检查拒掉的 2xx JSON 必须产生失败状态（上游成功状态不能透给客户端）
@@ -232,7 +237,8 @@ pub(super) fn classify(
     if is_risk_rejection(status, body) {
         return fatal(
             failed,
-            "ZCode 上游风控拒绝（3012），不是额度耗尽；已停止本次重试，请到官方客户端核对".to_string(),
+            "ZCode 上游风控拒绝（3012），不是额度耗尽；已停止本次重试，请到官方客户端核对"
+                .to_string(),
         );
     }
     if is_captcha_challenge(body) {
@@ -281,7 +287,8 @@ pub(super) fn classify(
     if code == Some(3001) {
         return fatal(
             failed,
-            "ZCode 上游参数校验失败（3001），请核对设备标识与请求格式；常见成因是设备标识缺失".to_string(),
+            "ZCode 上游参数校验失败（3001），请核对设备标识与请求格式；常见成因是设备标识缺失"
+                .to_string(),
         );
     }
     if version_refused(status, body) {

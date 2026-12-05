@@ -651,10 +651,7 @@ fn text_block(text: String, cache_control: Option<Value>) -> Value {
 /// 里显示的那份，两条路径因此共用同一批行与标签 —— 用户改一行、删一行都不会出现
 /// 「界面上一套、实际发出去另一套」。
 fn environment_section(data: &Value, model: &str) -> String {
-    substitute(
-        &environment_template(data),
-        &template_values(data, model),
-    )
+    substitute(&environment_template(data), &template_values(data, model))
 }
 
 /// Environment 段的模板形态（运行值换成占位符）。
@@ -935,13 +932,9 @@ mod local_precondition {
         // 免得将来新增用例把这条变成「其实有令牌，所以断言的是成功路径」。
         assert_eq!(0, captcha::ready(), "对照组前提：令牌池为空");
 
-        let error = build_request(
-            &session_on_start_plan(),
-            &chat_body(),
-            &HeaderMap::new(),
-        )
-        .err()
-        .expect("没有令牌的 start-plan 请求必须失败");
+        let error = build_request(&session_on_start_plan(), &chat_body(), &HeaderMap::new())
+            .err()
+            .expect("没有令牌的 start-plan 请求必须失败");
         assert_eq!(
             i64::from(readiness::LOCAL_PRECONDITION_STATUS),
             i64::from(error.status_code),
@@ -990,12 +983,8 @@ mod local_precondition {
             "令牌入库当场撤闸门（不等 TTL 到期）"
         );
 
-        let plan = build_request(
-            &session_on_start_plan(),
-            &chat_body(),
-            &HeaderMap::new(),
-        )
-        .expect("有一颗令牌时，同一条路径应当构造得出请求");
+        let plan = build_request(&session_on_start_plan(), &chat_body(), &HeaderMap::new())
+            .expect("有一颗令牌时，同一条路径应当构造得出请求");
         assert!(
             plan.url.contains("/zcode-plan/anthropic/v1/messages"),
             "走的是活动套餐那条门：{}",

@@ -114,8 +114,8 @@ pub(super) async fn query(
             "ZCode 账号缺少编码套餐 API Key，请重新登录或补填凭证",
         ));
     }
-    let base =
-        site::env_override("MONITOR_BASE_URL").unwrap_or_else(|| site::MONITOR_BASE_URL.to_string());
+    let base = site::env_override("MONITOR_BASE_URL")
+        .unwrap_or_else(|| site::MONITOR_BASE_URL.to_string());
     let url = format!("{base}{QUOTA_PATH}");
     // 展示用的来源串（环境变量覆盖过基址时也如实反映）
     let source = format!("{}/api/monitor", base.trim_start_matches("https://"));

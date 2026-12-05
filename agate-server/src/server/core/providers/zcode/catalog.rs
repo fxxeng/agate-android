@@ -193,22 +193,15 @@ async fn released_via_configs(proxy: Option<&ResolvedProxy>) -> Result<Value, Ga
         super::claim::urlencode(super::claim::platform()),
     );
     let headers = super::adapter::identity_headers(None);
-    let response = send_raw(
-        "GET",
-        &url,
-        None,
-        &headers,
-        proxy,
-        Some(REQUEST_TIMEOUT_MS),
-    )
-    .await
-    .map_err(|error| {
-        if error.is_timeout() {
-            GatewayError::with_status(504, "ZCode 模型配置查询超时")
-        } else {
-            GatewayError::with_status(502, format!("ZCode 模型配置查询失败: {error}"))
-        }
-    })?;
+    let response = send_raw("GET", &url, None, &headers, proxy, Some(REQUEST_TIMEOUT_MS))
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                GatewayError::with_status(504, "ZCode 模型配置查询超时")
+            } else {
+                GatewayError::with_status(502, format!("ZCode 模型配置查询失败: {error}"))
+            }
+        })?;
     if !(200..300).contains(&response.status) {
         return Err(GatewayError::with_status(
             502,
@@ -317,11 +310,7 @@ fn configured(document: &Value, provider_ids: &[&str]) -> Result<Vec<Value>, Gat
             "ZCode 官方配置未包含当前套餐通道",
         ));
     }
-    ids.retain(|name| {
-        !disabled
-            .iter()
-            .any(|id| id.eq_ignore_ascii_case(name))
-    });
+    ids.retain(|name| !disabled.iter().any(|id| id.eq_ignore_ascii_case(name)));
     if ids.len() > MAX_MODELS {
         return Err(GatewayError::with_status(502, "ZCode 当前套餐模型数量过多"));
     }
@@ -330,10 +319,7 @@ fn configured(document: &Value, provider_ids: &[&str]) -> Result<Vec<Value>, Gat
     // （上游同一处，防止一个恶意正则把我们的内存吃光）
     let global_rules = items(&model_rules["modelRules"], false)?;
     if global_rules.len() > MAX_GLOBAL_RULES {
-        return Err(GatewayError::with_status(
-            502,
-            "ZCode 官方模型匹配规则过多",
-        ));
+        return Err(GatewayError::with_status(502, "ZCode 官方模型匹配规则过多"));
     }
     let mut matchers: Vec<(regex::Regex, &Value)> = Vec::new();
     let mut pattern_bytes = 0usize;
@@ -341,9 +327,7 @@ fn configured(document: &Value, provider_ids: &[&str]) -> Result<Vec<Value>, Gat
         let pattern = rule["modelMatch"]
             .as_str()
             .filter(|pattern| pattern.len() <= 2048)
-            .ok_or_else(|| {
-                GatewayError::with_status(502, "ZCode 官方模型匹配规则无效")
-            })?;
+            .ok_or_else(|| GatewayError::with_status(502, "ZCode 官方模型匹配规则无效"))?;
         pattern_bytes = pattern_bytes.saturating_add(pattern.len());
         if pattern_bytes > 64 * 1024 {
             return Err(GatewayError::with_status(
@@ -356,9 +340,7 @@ fn configured(document: &Value, provider_ids: &[&str]) -> Result<Vec<Value>, Gat
             .size_limit(256 * 1024)
             .dfa_size_limit(256 * 1024)
             .build()
-            .map_err(|_| {
-                GatewayError::with_status(502, "ZCode 官方模型匹配规则无法安全解析")
-            })?;
+            .map_err(|_| GatewayError::with_status(502, "ZCode 官方模型匹配规则无法安全解析"))?;
         matchers.push((matcher, &rule["config"]));
     }
 
@@ -588,8 +570,11 @@ mod vectors {
         // 编码套餐的 providerId 不在配置里：报错，绝不落地空清单
         assert!(configured(&document, &["account:bigmodel-individual-coding-plan"]).is_err());
         // 套餐池的两个候选里有一个在，就拿得到
-        let models = configured(&document, &["account:bigmodel-start-plan", "account:zai-start-plan"])
-            .expect("套餐池的第二个候选在配置里");
+        let models = configured(
+            &document,
+            &["account:bigmodel-start-plan", "account:zai-start-plan"],
+        )
+        .expect("套餐池的第二个候选在配置里");
         assert_eq!(1, models.len());
     }
 
@@ -641,12 +626,24 @@ mod vectors {
             {"ends_at": 0, "entitlements": [{"show_name": "周末活动"}]},
         ]});
         let names = billing_model_names(&data);
-        assert!(names.contains(&"glm-5.3".to_string()), "`model:` 前缀取后段");
-        assert!(names.contains(&"glm-5.3-flash".to_string()), "裸值整段是模型名");
+        assert!(
+            names.contains(&"glm-5.3".to_string()),
+            "`model:` 前缀取后段"
+        );
+        assert!(
+            names.contains(&"glm-5.3-flash".to_string()),
+            "裸值整段是模型名"
+        );
         assert!(names.contains(&"glm-5.2".to_string()), "show_name 兜底");
         assert!(!names.contains(&"glm-4.6".to_string()), "过期套餐不算");
-        assert!(!names.iter().any(|name| name.contains("周末")), "活动名不是模型名");
-        assert!(!names.contains(&"region:cn".to_string()), "非 model: 前缀跳过");
+        assert!(
+            !names.iter().any(|name| name.contains("周末")),
+            "活动名不是模型名"
+        );
+        assert!(
+            !names.contains(&"region:cn".to_string()),
+            "非 model: 前缀跳过"
+        );
         // 没有 plans 字段 → 空（调用方因此不收窄，而不是清空目录）
         assert!(billing_model_names(&json!({})).is_empty());
     }

@@ -31,9 +31,7 @@ use crate::server::errors::GatewayError;
 // marketing 是 claim 的子模块：claim 自身的符号用 `super::`，而 site 是 claim
 // 的父模块 zcode 下的兄弟模块，要走 `super::super::`（与 plan.rs 的测试模块同范式）。
 use super::super::site;
-use super::{
-    app_version, error_message, parse_plan, platform, ClaimablePlan, REQUEST_TIMEOUT_MS,
-};
+use super::{app_version, error_message, parse_plan, platform, ClaimablePlan, REQUEST_TIMEOUT_MS};
 
 const QUERY_PATH: &str = "/api/v1/marketing/touch";
 const REPORT_PATH: &str = "/api/v1/marketing/touch/action";

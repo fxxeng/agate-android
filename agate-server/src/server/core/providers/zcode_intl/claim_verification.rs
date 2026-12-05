@@ -149,9 +149,7 @@ pub async fn prepare(
     // 免除领取验证（上游同一处注释）。
     let config = claim::captcha_config(proxy)
         .await?
-        .ok_or_else(|| {
-            GatewayError::with_status(502, "领取验证配置不完整，未发送领取请求")
-        })?;
+        .ok_or_else(|| GatewayError::with_status(502, "领取验证配置不完整，未发送领取请求"))?;
     if !config.enabled {
         return Ok(None);
     }
@@ -204,7 +202,8 @@ async fn request(
                 plan_name: plan.name.clone(),
                 config,
                 expires_at: crate::server::logging::now_ms()
-                    + i64::try_from(budget.as_millis()).unwrap_or(VERIFY_TIMEOUT.as_millis() as i64),
+                    + i64::try_from(budget.as_millis())
+                        .unwrap_or(VERIFY_TIMEOUT.as_millis() as i64),
                 deadline: Instant::now() + budget,
                 client_id: None,
                 reply,
@@ -262,7 +261,8 @@ pub fn poll(payload: &Value) -> Result<Value, String> {
     // 已经领着的任务优先（保持独占）；领着的任务若不在自己声明的范围内就
     // **不**继续给它（那是范围变了，不该继续握着别人的任务）。
     let owned = broker.requests.iter().find_map(|(id, request)| {
-        (request.client_id.as_deref() == Some(client_id)).then(|| (id.clone(), matches_scope(request)))
+        (request.client_id.as_deref() == Some(client_id))
+            .then(|| (id.clone(), matches_scope(request)))
     });
     let selected = match owned {
         Some((id, true)) => Some(id),
@@ -379,7 +379,10 @@ fn new_request_id() -> String {
     }
     format!(
         "zcode_claim_{}",
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
     )
 }
 
@@ -451,7 +454,10 @@ mod vectors {
 
         // 不声明范围的界面：两条都可能被领（这里断言它拿到的是某一条，不是 null）
         let wide = poll(&json!({"clientId": "panel-2", "ready": true})).expect("不限范围合法");
-        assert!(wide["task"]["requestId"].is_string(), "不限范围的界面应当领得到任务");
+        assert!(
+            wide["task"]["requestId"].is_string(),
+            "不限范围的界面应当领得到任务"
+        );
         clear();
     }
 
@@ -493,12 +499,15 @@ mod vectors {
 
         // 凭据带 CR/LF/NUL 一律拒（它会进请求头）
         for bad in ["proof\r\nX: 1", "proof\nx", "proof\0x"] {
-            assert!(complete(&json!({
-                "requestId": id, "clientId": "panel-1",
-                "accountId": "zcode-user-1", "planId": "plan-a",
-                "status": "verified", "param": bad
-            }))
-            .is_err(), "{bad:?} 必须被拒");
+            assert!(
+                complete(&json!({
+                    "requestId": id, "clientId": "panel-1",
+                    "accountId": "zcode-user-1", "planId": "plan-a",
+                    "status": "verified", "param": bad
+                }))
+                .is_err(),
+                "{bad:?} 必须被拒"
+            );
         }
 
         // 独占界面回传：被接受

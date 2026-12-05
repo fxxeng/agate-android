@@ -90,10 +90,14 @@ pub async fn poll(body: Bytes) -> Response {
         None => {
             let intl = zcode_intl::claim_verification::poll(&payload);
             let cn = zcode::claim_verification::poll(&payload);
+            // 任一家有任务就回它；都没有就回国内版的空回执；两家都报错才报
+            // （一家报错、另一家正常时不报 —— 那条心跳本身是合法的）
             match (intl, cn) {
                 (Ok(reply), _) if reply["active"] == true => ok_json(reply),
+                (_, Ok(reply)) if reply["active"] == true => ok_json(reply),
+                (Ok(reply), _) => ok_json(reply),
                 (_, Ok(reply)) => ok_json(reply),
-                (Err(message), _) => management_error(400, message),
+                (Err(message), Err(_)) => management_error(400, message),
             }
         }
     }
