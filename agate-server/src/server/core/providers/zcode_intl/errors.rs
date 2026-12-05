@@ -406,7 +406,7 @@ mod vectors {
         // 单位判据：> 1e11 是毫秒，否则是秒
         assert_eq!(
             Some(1_700_000_000_000),
-            reset_at(&json!({ "reset_at": 1_700_000_000_000 }))
+            reset_at(&json!({ "reset_at": 1_700_000_000_000i64 }))
         );
     }
 

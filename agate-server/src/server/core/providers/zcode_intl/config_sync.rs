@@ -290,13 +290,18 @@ mod sync_rules {
         let other_home = json!({"id": "trae-1", "provider": "trae", "enabled": true});
         let no_id = json!({"provider": "zcode", "enabled": true, "zcodePlan": PLAN_START});
 
-        // 分叉后本模块只认 `zcode`：国际版账号归 `zcode_intl::config_sync`，
+        // 分叉后本模块只认 `zcode-intl`：国内版账号归 `zcode::config_sync`，
         // 在这里必须被挡掉（否则两家的同步循环会各自拿对方的账号去问同一份配置，
         // 而那份配置与账号无关 —— 换着问只是多打几次同一个 GET）。
         assert_eq!(
             None,
+            pick_start_plan_account(&[coding.clone()]),
+            "国内版账号不是本模块的候选"
+        );
+        assert_eq!(
+            Some("zcode-intl-user-2".to_string()),
             pick_start_plan_account(&[coding.clone(), intl.clone()]),
-            "国际版账号不是本模块的候选"
+            "走活动套餐的国际版账号被挑出来，编码套餐的不算"
         );
         assert_eq!(
             None,
@@ -305,19 +310,21 @@ mod sync_rules {
         );
         // 缺 `enabled` 键按启用处理（与选路侧同一口径：只有 `Some(false)` 才是禁用）
         assert_eq!(
-            Some("zcode-user-7".to_string()),
-            pick_start_plan_account(&[json!({"id": "zcode-user-7", "provider": "zcode",
-                                             "zcodePlan": PLAN_START})]),
+            Some("zcode-intl-user-7".to_string()),
+            pick_start_plan_account(
+                &[json!({"id": "zcode-intl-user-7", "provider": "zcode-intl",
+                                             "zcodePlan": PLAN_START})]
+            ),
             "老记录里没有 enabled 键，不该把这一家当成没人用"
         );
         // 多个候选时取**第一个**：每轮只问一个账号，别跳着换着问
         // （那份配置与账号无关，换着问只是多打几次同一个 GET）
         assert_eq!(
-            Some("zcode-user-3".to_string()),
+            Some("zcode-intl-user-3".to_string()),
             pick_start_plan_account(&[
-                json!({"id": "zcode-user-3", "provider": "zcode",
+                json!({"id": "zcode-intl-user-3", "provider": "zcode-intl",
                        "enabled": true, "zcodePlan": PLAN_START}),
-                json!({"id": "zcode-user-4", "provider": "zcode",
+                json!({"id": "zcode-intl-user-4", "provider": "zcode-intl",
                        "enabled": true, "zcodePlan": PLAN_START}),
             ]),
         );

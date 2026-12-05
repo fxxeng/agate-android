@@ -50,7 +50,11 @@ async fn mock_upstream(
 
 #[tokio::test]
 async fn zcode_http_200_quota_json_is_classified_before_streaming_without_resend() {
-    for adapter in [&ZCODE_ADAPTER, &ZCODE_INTL_ADAPTER] {
+    // 分叉后两家是**两个不同的类型**（`zcode::adapter::ZcodeAdapter` 与
+    // `zcode_intl::adapter::ZcodeAdapter`），裸数组要求同类型，因此这里收成
+    // trait object —— `send_with_retry` 本来就收 `&dyn ProviderAdapter`。
+    let adapters: [&dyn ProviderAdapter; 2] = [&ZCODE_ADAPTER, &ZCODE_INTL_ADAPTER];
+    for adapter in adapters {
         let (transport, hits, task) =
             mock_upstream(200, "application/json; charset=utf-8", QUOTA_BODY).await;
         let mut budget = RetryBudget::new(3);
@@ -111,35 +115,48 @@ fn zcode_header_detection_handles_mime_parameters_without_requiring_sse_headers(
 
 #[tokio::test]
 async fn zcode_http_auth_and_quota_errors_keep_their_status() {
-    for (status, body) in [(401, ""), (429, r#"{"msg":"rate limited"}"#)] {
-        let (transport, _, task) = mock_upstream(status, "application/json", body).await;
-        let result = send_with_retry(
-            &ZCODE_ADAPTER,
-            &transport,
-            &mut RetryBudget::new(0),
-            None,
-            &RequestTelemetry::new(),
-            false,
-            // 这些用例走对话形态（生图有独立的 images 用例）
-            None,
-        )
-        .await;
-        task.abort();
-        let failure = match result {
-            Err(failure) => failure,
-            Ok(_) => panic!("HTTP error must not be accepted"),
-        };
-        assert_eq!(failure.error.status_code, i32::from(status));
-        if status == 401 {
-            assert!(matches!(
-                failure.class,
-                UpstreamErrorClass::TokenExpired { .. }
-            ));
-        } else {
-            assert!(matches!(
-                failure.class,
-                UpstreamErrorClass::QuotaLimited { .. }
-            ));
+    // 裸 429（没有任何业务码）两地**刻意不同**，这正是分叉的理由之一：
+    //   · 国内版不猜额度 —— `Fatal` + 429（账号不会被无谓冷却、不进顺延池）；
+    //   · 国际版照上游 intl 的口径归 `QuotaLimited`（进 429 顺延池换号重试）。
+    // 401 两地一致（`TokenExpired`）。
+    let adapters: [(&dyn ProviderAdapter, bool); 2] =
+        [(&ZCODE_ADAPTER, false), (&ZCODE_INTL_ADAPTER, true)];
+    for (adapter, bare_429_is_quota) in adapters {
+        for (status, body) in [(401u16, ""), (429, r#"{"msg":"rate limited"}"#)] {
+            let (transport, _, task) = mock_upstream(status, "application/json", body).await;
+            let result = send_with_retry(
+                adapter,
+                &transport,
+                &mut RetryBudget::new(0),
+                None,
+                &RequestTelemetry::new(),
+                false,
+                // 这些用例走对话形态（生图有独立的 images 用例）
+                None,
+            )
+            .await;
+            task.abort();
+            let failure = match result {
+                Err(failure) => failure,
+                Ok(_) => panic!("HTTP error must not be accepted"),
+            };
+            assert_eq!(failure.error.status_code, i32::from(status));
+            if status == 401 {
+                assert!(matches!(
+                    failure.class,
+                    UpstreamErrorClass::TokenExpired { .. }
+                ));
+            } else if bare_429_is_quota {
+                assert!(
+                    matches!(failure.class, UpstreamErrorClass::QuotaLimited { .. }),
+                    "国际版的裸 429 归 QuotaLimited"
+                );
+            } else {
+                assert!(
+                    matches!(failure.class, UpstreamErrorClass::Fatal { status: 429, .. }),
+                    "国内版的裸 429 不猜额度，归 Fatal + 429"
+                );
+            }
         }
     }
 }

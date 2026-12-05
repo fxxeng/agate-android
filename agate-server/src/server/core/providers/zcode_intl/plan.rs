@@ -894,7 +894,7 @@ mod local_precondition {
 
     use super::build_request;
     use crate::server::core::providers::readiness;
-    use crate::server::core::providers::zcode::captcha;
+    use crate::server::core::providers::zcode_intl::captcha;
 
     /// 一条「足够走到取令牌那一步」的请求：有 jwt、有点名的模型名。
     fn session_on_start_plan() -> serde_json::Value {
@@ -950,7 +950,7 @@ mod local_precondition {
             message = error.message
         );
         assert!(
-            readiness::gated("zcode"),
+            readiness::gated("zcode-intl"),
             "当场登记闸门，下一条请求就不必再撞一次本地失败"
         );
         assert!(!readiness::gated("catpaw"), "另一家没道理被牵连");
@@ -969,7 +969,7 @@ mod local_precondition {
         // 直接断言「推完没闸门」会靠「本来就没有闸门」蒙绿（上一条用例已经清过表，
         // 那种绿什么都没说）。
         assert!(
-            readiness::hold("zcode", "令牌池为空"),
+            readiness::hold("zcode-intl", "令牌池为空"),
             "前置：这一家正被本地闸门挡着"
         );
         captcha::push(&fake_certificate(), "cn");
@@ -979,7 +979,7 @@ mod local_precondition {
             "畸形值会被丢掉：入池没成功就等于没做正对照"
         );
         assert!(
-            !readiness::gated("zcode"),
+            !readiness::gated("zcode-intl"),
             "令牌入库当场撤闸门（不等 TTL 到期）"
         );
 
@@ -1022,7 +1022,7 @@ mod token_free_channel {
 
     use super::build_request;
     use crate::server::core::providers::readiness;
-    use crate::server::core::providers::zcode::captcha;
+    use crate::server::core::providers::zcode_intl::captcha;
 
     #[test]
     fn a_token_free_request_carries_neither_captcha_header() {

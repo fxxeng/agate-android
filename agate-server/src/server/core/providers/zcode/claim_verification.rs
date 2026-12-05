@@ -403,10 +403,17 @@ mod vectors {
 
     use super::*;
 
+    /// 挂起任务的接收端必须**活着**：`prune` 会把 `reply.is_closed()` 的任务当场摘掉
+    /// （领取侧超时/取消后通道就关了）。所以这里把接收端存进静态表保活，
+    /// 否则 `seed` 刚登记完、下一行 `poll` 就发现任务没了。
+    static KEEP_ALIVE: Mutex<Vec<oneshot::Receiver<Result<Verification, String>>>> =
+        Mutex::new(Vec::new());
+
     /// 造一条挂起的任务（不经过 `prepare`：那个入口要真网络取配置）。
     fn seed(provider: &'static str, account: &str, plan_id: &str) -> String {
         let id = new_request_id();
-        let (reply, _receive) = oneshot::channel();
+        let (reply, receive) = oneshot::channel();
+        KEEP_ALIVE.lock().expect("测试里锁不该中毒").push(receive);
         let mut broker = broker().lock().expect("测试里锁不该中毒");
         broker.requests.insert(
             id.clone(),

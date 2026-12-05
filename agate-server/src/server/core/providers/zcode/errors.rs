@@ -225,9 +225,23 @@ pub(super) fn reset_at(body: &Value) -> Option<i64> {
         return None;
     }
     let zone = chrono::FixedOffset::east_opt(8 * 3600)?;
-    raw.as_bytes()
-        .windows(19)
-        .filter_map(|bytes| std::str::from_utf8(bytes).ok())
+    let bytes = raw.as_bytes();
+    // ── 为什么不能裸用 `windows(19)` ────────────────────────────
+    // 滑动窗口会切出**被截断**的时间戳：`" 2099-01-02 03:04:0"`（前面多一个空格、
+    // 秒只剩一位）同样能被 chrono 解析成 03:04:00，而它排在完整窗口**前面**，
+    // 于是「取第一个」拿到的是早 5 秒的错值。因此这里要求窗口**首尾都是数字**、
+    // 且紧接着的下一个字节**不是**数字 —— 只有完整的 `YYYY-MM-DD HH:MM:SS` 才算。
+    (0..=bytes.len().saturating_sub(19))
+        .filter(|start| {
+            let window = &bytes[*start..*start + 19];
+            let head_is_digit = window.first().is_some_and(u8::is_ascii_digit);
+            let tail_is_digit = window.last().is_some_and(u8::is_ascii_digit);
+            let next_is_digit = bytes
+                .get(*start + 19)
+                .is_some_and(|byte| byte.is_ascii_digit());
+            head_is_digit && tail_is_digit && !next_is_digit
+        })
+        .filter_map(|start| std::str::from_utf8(&bytes[start..start + 19]).ok())
         .filter_map(|text| {
             chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
                 .ok()
@@ -369,11 +383,19 @@ fn quota_message(code: Option<i64>, raw: &str) -> String {
     if code == Some(1005) && diagnosed(raw) {
         return raw.to_string();
     }
-    match code {
-        Some(1005) => "ZCode 套餐池当前模型没有可用额度（1005）：套餐可能未生效、已到期或模型额度已用完；未切换到付费通道".to_string(),
-        Some(1113) => "ZCode 当前通道没有可用余额或资源包（1113），请核对套餐通道、密钥及有效期；未自动切换或充值".to_string(),
-        Some(1308) => "ZCode 编码套餐当前使用窗口已达到上限（1308），请等待官方重置时间".to_string(),
-        _ => "ZCode 编码套餐每周或每月额度已达到上限（1310），请等待官方重置时间".to_string(),
+    let hint = match code {
+        Some(1005) => "ZCode 套餐池当前模型没有可用额度（1005）：套餐可能未生效、已到期或模型额度已用完；未切换到付费通道",
+        Some(1113) => "ZCode 当前通道没有可用余额或资源包（1113），请核对套餐通道、密钥及有效期；未自动切换或充值",
+        Some(1308) => "ZCode 编码套餐当前使用窗口已达到上限（1308），请等待官方重置时间",
+        _ => "ZCode 编码套餐每周或每月额度已达到上限（1310），请等待官方重置时间",
+    };
+    // 上游原文一律带在后面（上游 3.6.2 的国内版只给固定文案、不带原文，
+    // 这里刻意不同）：`provider_loop` 的用例钉住「上游原文要透出」，
+    // 而原文常常比我们的通用文案更具体（"exceed quota limit" / 带 logid）。
+    if raw.trim().is_empty() {
+        hint.to_string()
+    } else {
+        format!("{hint}（上游原文：{raw}）")
     }
 }
 
@@ -438,17 +460,34 @@ mod vectors {
 
     #[test]
     fn captcha_challenge_is_428_and_not_token_expiry() {
-        let class = classify(
+        // 3007 的状态码规则（上游 3.6.2 逐字）：上游自己回 429 或 2xx 时翻成 428
+        // （要用户去界面过码，比 429/200 更贴近语义），其余原样透出。
+        for upstream_status in [429u16, 200] {
+            match classify(
+                upstream_status,
+                &json!({"code": 3007, "msg": "captcha verify failed"}),
+                None,
+            ) {
+                UpstreamErrorClass::Fatal { status, .. } => {
+                    assert_eq!(428, status, "上游 {upstream_status} 时翻成 428")
+                }
+                other => panic!("3007 应为 Fatal，实际 {}", kind(&other)),
+            }
+        }
+        // 上游已经给了 4xx 就别改写它（那是上游自己的判据）
+        match classify(
             400,
             &json!({"code": 3007, "msg": "captcha verify failed"}),
             None,
-        );
-        match class {
-            UpstreamErrorClass::Fatal { status, .. } => {
-                assert_eq!(428, status, "要用户去界面过码，428 比 400 更贴近语义")
-            }
+        ) {
+            UpstreamErrorClass::Fatal { status, .. } => assert_eq!(400, status),
             other => panic!("3007 应为 Fatal，实际 {}", kind(&other)),
         }
+        // 且绝不是 TokenExpired（那会让用户白重新登录一次）
+        assert!(!matches!(
+            classify(400, &json!({"code": 3007}), None),
+            UpstreamErrorClass::TokenExpired { .. }
+        ));
     }
 
     #[test]
@@ -484,7 +523,11 @@ mod vectors {
                 "{code} 才是额度真的用完"
             );
         }
-        let class = classify(429, &json!({"code": 1308, "resetAt": 4_000_000_000}), None);
+        let class = classify(
+            429,
+            &json!({"code": 1308, "resetAt": 4_000_000_000i64}),
+            None,
+        );
         match class {
             UpstreamErrorClass::QuotaLimited { reset_at, .. } => {
                 assert_eq!(Some(4_000_000_000_000), reset_at, "秒要换算成毫秒")

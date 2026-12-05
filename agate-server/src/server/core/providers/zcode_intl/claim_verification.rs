@@ -403,10 +403,17 @@ mod vectors {
 
     use super::*;
 
+    /// 挂起任务的接收端必须**活着**：`prune` 会把 `reply.is_closed()` 的任务当场摘掉
+    /// （领取侧超时/取消后通道就关了）。所以这里把接收端存进静态表保活，
+    /// 否则 `seed` 刚登记完、下一行 `poll` 就发现任务没了。
+    static KEEP_ALIVE: Mutex<Vec<oneshot::Receiver<Result<Verification, String>>>> =
+        Mutex::new(Vec::new());
+
     /// 造一条挂起的任务（不经过 `prepare`：那个入口要真网络取配置）。
     fn seed(provider: &'static str, account: &str, plan_id: &str) -> String {
         let id = new_request_id();
-        let (reply, _receive) = oneshot::channel();
+        let (reply, receive) = oneshot::channel();
+        KEEP_ALIVE.lock().expect("测试里锁不该中毒").push(receive);
         let mut broker = broker().lock().expect("测试里锁不该中毒");
         broker.requests.insert(
             id.clone(),
@@ -440,13 +447,13 @@ mod vectors {
     #[test]
     fn a_scoped_client_never_sees_another_accounts_task() {
         clear();
-        let mine = seed("zcode", "zcode-user-1", "plan-a");
-        let _theirs = seed("zcode", "zcode-user-2", "plan-b");
+        let mine = seed("zcode-intl", "zcode-intl-user-1", "plan-a");
+        let _theirs = seed("zcode-intl", "zcode-intl-user-2", "plan-b");
 
         // 声明只服务 user-1 的界面：只该看到自己的那条
         let reply = poll(&json!({
             "clientId": "panel-1", "ready": true,
-            "accountId": "zcode-user-1", "provider": "zcode"
+            "accountId": "zcode-intl-user-1", "provider": "zcode-intl"
         }))
         .expect("范围声明合法");
         assert!(reply["active"] == true);
@@ -465,7 +472,7 @@ mod vectors {
     fn a_half_declared_scope_is_rejected() {
         clear();
         // 只给账号不给 provider、只给 provider 不给账号、provider 不是 ZCode 系
-        assert!(poll(&json!({"clientId": "p", "accountId": "zcode-user-1"})).is_err());
+        assert!(poll(&json!({"clientId": "p", "accountId": "zcode-intl-user-1"})).is_err());
         assert!(poll(&json!({"clientId": "p", "provider": "zcode"})).is_err());
         assert!(poll(&json!({"clientId": "p", "accountId": "a", "provider": "trae"})).is_err());
         // clientId 缺失 / 带控制字符
@@ -477,22 +484,22 @@ mod vectors {
     #[test]
     fn only_the_owning_panel_can_complete_a_task() {
         clear();
-        let id = seed("zcode", "zcode-user-1", "plan-a");
+        let id = seed("zcode-intl", "zcode-intl-user-1", "plan-a");
         poll(&json!({"clientId": "panel-1", "ready": true,
-                     "accountId": "zcode-user-1", "provider": "zcode"}))
+                     "accountId": "zcode-intl-user-1", "provider": "zcode-intl"}))
         .expect("界面领走任务");
 
         // 别的界面回传：不匹配，如实报错
         let stolen = complete(&json!({
             "requestId": id, "clientId": "panel-2",
-            "accountId": "zcode-user-1", "planId": "plan-a", "status": "verified",
+            "accountId": "zcode-intl-user-1", "planId": "plan-a", "status": "verified",
             "param": "proof-12345"
         }));
         assert!(stolen.is_err(), "非独占界面回传必须被拒");
         // 套餐对不上同样拒
         assert!(complete(&json!({
             "requestId": id, "clientId": "panel-1",
-            "accountId": "zcode-user-1", "planId": "plan-b", "status": "verified",
+            "accountId": "zcode-intl-user-1", "planId": "plan-b", "status": "verified",
             "param": "proof-12345"
         }))
         .is_err());
@@ -502,7 +509,7 @@ mod vectors {
             assert!(
                 complete(&json!({
                     "requestId": id, "clientId": "panel-1",
-                    "accountId": "zcode-user-1", "planId": "plan-a",
+                    "accountId": "zcode-intl-user-1", "planId": "plan-a",
                     "status": "verified", "param": bad
                 }))
                 .is_err(),
@@ -513,7 +520,7 @@ mod vectors {
         // 独占界面回传：被接受
         let ok = complete(&json!({
             "requestId": id, "clientId": "panel-1",
-            "accountId": "zcode-user-1", "planId": "plan-a",
+            "accountId": "zcode-intl-user-1", "planId": "plan-a",
             "status": "verified", "param": "proof-12345"
         }))
         .expect("独占界面回传合法");
@@ -521,7 +528,7 @@ mod vectors {
         // 重复回传：任务已摘掉，如实回 expired
         let again = complete(&json!({
             "requestId": id, "clientId": "panel-1",
-            "accountId": "zcode-user-1", "planId": "plan-a",
+            "accountId": "zcode-intl-user-1", "planId": "plan-a",
             "status": "verified", "param": "proof-12345"
         }))
         .expect("过期回传不是错误");
@@ -533,13 +540,13 @@ mod vectors {
     #[test]
     fn an_unknown_status_is_rejected_rather_than_guessed() {
         clear();
-        let id = seed("zcode", "zcode-user-1", "plan-a");
+        let id = seed("zcode-intl", "zcode-intl-user-1", "plan-a");
         poll(&json!({"clientId": "panel-1", "ready": true,
-                     "accountId": "zcode-user-1", "provider": "zcode"}))
+                     "accountId": "zcode-intl-user-1", "provider": "zcode-intl"}))
         .expect("界面领走任务");
         assert!(complete(&json!({
             "requestId": id, "clientId": "panel-1",
-            "accountId": "zcode-user-1", "planId": "plan-a", "status": "whatever"
+            "accountId": "zcode-intl-user-1", "planId": "plan-a", "status": "whatever"
         }))
         .is_err());
         clear();
