@@ -34,10 +34,10 @@
 //! 账单为空而配置有模型时**不覆盖旧目录**（那意味着账单没读到，不是「这个账号
 //! 一个模型都没有」）。
 //!
-//! ── 失败语义：与静态表共存 ──────────────────────────────────
-//! 拉取失败（网络 / 上游没下发 / 格式认不出）时**保留静态表**（见 `models::list`）：
-//! 静态表是兜底而不是被替换掉的东西。区分两种「没拿到」：成功的空清单按空收，
-//! 读取失败才算失败（上游同一处口径）。
+//! ── 失败语义：保留上次成功拉取的缓存 ────────────────────────
+//! 拉取失败（网络 / 上游没下发 / 格式认不出）时**保留上一次成功拉取的缓存**：
+//! 没有静态兜底（见 `adapter::list_models`）—— 清单只有官方目录一个事实来源。
+//! 区分两种「没拿到」：成功的空清单按空收，读取失败才算失败（上游同一处口径）。
 //!
 //! ── 硬约束 ──────────────────────────────────────────────────
 //! release 是 `panic=abort`：本文件零 unwrap/expect/panic，取值一律走 Option 链。
@@ -111,7 +111,7 @@ fn write_snapshot(plan: &'static str, models: Vec<Value>) {
     }
 }
 
-/// 当前缓存的目录（没有缓存时给 `None`，调用方回落静态表）。
+/// 当前缓存的目录（没有缓存时给 `None`，调用方返回空清单 —— 没有静态兜底）。
 ///
 /// `plan` 是账号的通道（`zcode::PLAN_CODING` / `PLAN_START`）—— 两条通道的
 /// 可用模型不同，缓存必须分开，否则切通道后模型页会显示另一条通道的清单。
@@ -142,7 +142,7 @@ fn provider_ids(plan: &str) -> &'static [&'static str] {
 /// 拉取并落地官方目录。
 ///
 /// `account` 是账号会话（要 `auth.accessToken` 与 `zcodePlan`）；`force` 跳过
-/// TTL。返回 `Ok(条目数)`；上游没给可用清单时返回 `Ok(0)`（调用方保留静态表）。
+/// TTL。返回 `Ok(条目数)`；上游没给可用清单时返回 `Ok(0)`（调用方保留上次缓存）。
 pub async fn refresh(
     account: &Value,
     proxy: Option<&ResolvedProxy>,
@@ -300,7 +300,7 @@ fn configured(document: &Value, provider_ids: &[&str]) -> Result<Vec<Value>, Gat
     Ok(ids
         .into_iter()
         .map(|name| {
-            // 静态表里有这个模型就以它为底（保住我们自己的规格与思考档位），
+            // 本地规格表里有这个模型就以它为底（保住有依据的规格与思考档位），
             // 没有就只给工具调用能力 —— 规格由下面的规则补
             let mut model = super::models::static_item(&name)
                 .unwrap_or_else(|| json!({ "supportsToolCall": true }));

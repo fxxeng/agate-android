@@ -46,7 +46,7 @@
 //! ── 子模块与当前进度 ────────────────────────────────────────
 //!   site.rs         站点身份（provider id / kind / 四个平面基址 / 环境变量前缀 /
 //!                   账号 id 前缀）—— 已完成
-//!   models.rs       模型清单（静态表）—— 已完成
+//!   models.rs       远程目录条目的规格补充 + 思考预算上限（不再是清单兜底）—— 已完成
 //!   claim.rs        限时套餐领取（双链路探测 / 领取 / 失败分类 / 调度语义）—— 已完成
 //!   claim/marketing.rs  营销活动发现（marketing/touch）与领取回执（touch/action）—— 已完成
 //!   activation.rs   激活事件上报（app_launch / app_daily_active；领取资格的前置动作）—— 已完成

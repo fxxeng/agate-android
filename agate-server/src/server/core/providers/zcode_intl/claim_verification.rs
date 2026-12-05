@@ -415,6 +415,11 @@ mod vectors {
     static KEEP_ALIVE: Mutex<Vec<oneshot::Receiver<Result<Verification, String>>>> =
         Mutex::new(Vec::new());
 
+    // broker 是**模块级单例**，上面的 4 条用例都调 `clear()` / `seed()` 改同一张表。
+    // libtest 默认并行跑，彼此会清掉对方刚登记的任务 —— CI 上随机红（本地单跑全过）。
+    // 用一个测试专用的全局锁把这一组串行化（与 `readiness::lock_for_tests` 同手法）。
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     /// 造一条挂起的任务（不经过 `prepare`：那个入口要真网络取配置）。
     fn seed(provider: &'static str, account: &str, plan_id: &str) -> String {
         let id = new_request_id();
@@ -452,6 +457,7 @@ mod vectors {
 
     #[test]
     fn a_scoped_client_never_sees_another_accounts_task() {
+        let _slot = TEST_LOCK.lock().expect("测试里锁不该中毒");
         clear();
         let mine = seed("zcode-intl", "zcode-intl-user-1", "plan-a");
         let _theirs = seed("zcode-intl", "zcode-intl-user-2", "plan-b");
@@ -476,6 +482,7 @@ mod vectors {
 
     #[test]
     fn a_half_declared_scope_is_rejected() {
+        let _slot = TEST_LOCK.lock().expect("测试里锁不该中毒");
         clear();
         // 只给账号不给 provider、只给 provider 不给账号、provider 不是 ZCode 系
         assert!(poll(&json!({"clientId": "p", "accountId": "zcode-intl-user-1"})).is_err());
@@ -489,6 +496,7 @@ mod vectors {
 
     #[test]
     fn only_the_owning_panel_can_complete_a_task() {
+        let _slot = TEST_LOCK.lock().expect("测试里锁不该中毒");
         clear();
         let id = seed("zcode-intl", "zcode-intl-user-1", "plan-a");
         poll(&json!({"clientId": "panel-1", "ready": true,
@@ -545,6 +553,7 @@ mod vectors {
 
     #[test]
     fn an_unknown_status_is_rejected_rather_than_guessed() {
+        let _slot = TEST_LOCK.lock().expect("测试里锁不该中毒");
         clear();
         let id = seed("zcode-intl", "zcode-intl-user-1", "plan-a");
         poll(&json!({"clientId": "panel-1", "ready": true,

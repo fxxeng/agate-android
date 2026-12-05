@@ -44,7 +44,6 @@ use super::super::adapter::{
     ChatRequestPlan, ModelRefreshOutcome, ProviderAdapter, ReasoningPatch, UpstreamErrorClass,
 };
 use super::super::ProviderKind;
-use super::models;
 use super::site;
 
 /// ZCode **国内版**适配器（无状态：所有差异都在 `site.rs` 的常量里）
@@ -69,19 +68,20 @@ impl ProviderAdapter for ZcodeAdapter {
         site::KIND
     }
 
-    /// 本家的模型清单：远程官方目录优先，没有缓存时回落静态表。
+    /// 本家的模型清单：**只认官方目录，没有静态兜底**。
     ///
     /// 远程目录按「套餐通道」分开缓存（两条通道可用模型不同，见 `catalog` 的
     /// 模块头）。`list_models` 是**同步**函数、也没有账号上下文，因此它只能读
     /// 缓存 —— 真正的拉取在 [`Self::refresh_models`] 里（界面上的「获取模型」
     /// 按钮走那条路）。
     ///
-    /// 回落静态表不是降级而是设计：上游没下发 / 拉取失败时，静态表仍然给出一份
-    /// 可用的清单（旧行为逐字保留）。
+    /// ── 为什么要去掉静态兜底 ──────────────────────────────────
+    /// 静态表是老版本的快照（本家只到 `glm-5.3`），上游上新（`glm-5.4`）时它
+    /// 会把新模型**挡在清单外** —— 用户以为「拉取没更新」，其实读到的是兜底表。
+    /// 现在清单只有官方目录一个事实来源：没有缓存就返回空，让界面显示「去获取
+    /// 模型」，而不是拿一份过期清单冒充当前可用模型。
     fn list_models(&self) -> Vec<Value> {
-        super::catalog::cached(super::PLAN_CODING)
-            .filter(|models| !models.is_empty())
-            .unwrap_or_else(models::list)
+        super::catalog::cached(super::PLAN_CODING).unwrap_or_default()
     }
 
     /// 映射上绑定的思考等级作为**默认档**注入（客户端自己点名了就让位）。
@@ -314,7 +314,7 @@ impl ProviderAdapter for ZcodeAdapter {
     ///
     /// `account_id` 为空时取本地区组内的当前账号（与 `session_access_token`
     /// 同一口径：非空 = 用户点名的账号，取不到就报错而不是回落队首）。
-    /// 拉取失败时**保留静态表**（`catalog` 的模块头），因此这里把失败如实报给
+    /// 拉取失败时**保留上一次成功拉取的缓存**（`catalog` 的模块头），因此这里把失败如实报给
     /// 用户（界面显示原因），而不是静默假装刷成功。
     fn refresh_models<'a>(
         &'a self,
@@ -339,7 +339,7 @@ impl ProviderAdapter for ZcodeAdapter {
             let proxy = crate::server::core::proxies::session_proxy(&session);
             match super::catalog::refresh(&session, proxy.as_ref(), force).await {
                 Ok(0) => {
-                    // 上游成功返回但一条都没有：按「没刷」收，静态表仍然在
+                    // 上游成功返回但一条都没有：按「没刷」收，上次缓存仍然在
                     ModelRefreshOutcome::unchanged()
                 }
                 Ok(count) => ModelRefreshOutcome::refreshed(count),
