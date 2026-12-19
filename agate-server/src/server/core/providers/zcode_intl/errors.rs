@@ -216,6 +216,17 @@ pub(super) fn reset_at(body: &Value) -> Option<i64> {
     })
 }
 
+/// 上游风控拒绝（3012）的文案：**带上当前请求的客户端版本号**（上游 0.1.8 新增），
+/// 提示用户去检查版本设置 —— 3012 最常见的成因就是客户端版本被拒。
+pub(super) fn risk_message(version: Option<&str>) -> String {
+    match version.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(version) => format!(
+            "ZCode 上游风控拒绝（3012，当前客户端版本 {version}），不是额度耗尽；已停止本次重试，请检查版本设置是否与最新官方客户端一致或到官方客户端核对"
+        ),
+        None => "ZCode 上游风控拒绝（3012），不是额度耗尽；已停止本次重试，请检查版本设置是否与最新官方客户端一致或到官方客户端核对".to_string(),
+    }
+}
+
 /// 上游错误 → 本项目的分类（`UpstreamErrorClass`）。处置顺序见模块头。
 ///
 /// `version` 是当前请求用的客户端版本号，只在「版本被拒」那一档进文案。
@@ -235,11 +246,7 @@ pub(super) fn classify(status: u16, body: &Value, version: Option<&str>) -> Upst
     };
 
     if is_risk_rejection(status, body) {
-        return fatal(
-            failed,
-            "ZCode 上游风控拒绝（3012），不是额度耗尽；已停止本次重试，请到官方客户端核对"
-                .to_string(),
-        );
+        return fatal(failed, risk_message(version).to_string());
     }
     if is_captcha_challenge(body) {
         // 国际版**没有** 428 那一档（国内版才有），原样透出上游状态。

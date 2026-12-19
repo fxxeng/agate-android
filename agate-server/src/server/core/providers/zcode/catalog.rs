@@ -184,13 +184,41 @@ pub async fn refresh(
     // 国内版：先问 `client/configs` 要 CDN 地址，再下载（国际版直接读公开仓库，
     // 见 `zcode_intl::catalog`）。
     let document = released_via_configs(proxy).await?;
-    let mut models = configured(&document, provider_ids(plan))?;
+    let (mut models, global_rules) = configured(&document, provider_ids(plan))?;
     if key == super::PLAN_START {
         // 套餐池：按账单收窄（见模块头）。账单读不到就不收窄 —— 那不是
         // 「这个账号一个模型都没有」，而是「我们没读到账单」。
         if let Ok(data) = super::balance::billing_plans(account, proxy).await {
             let names = billing_model_names(&data);
             if !names.is_empty() {
+                // 2026-12 上游 0.1.8：账单里有、目录没列的模型要**补进来**
+                // （静态规格 + 全局规则），而不是直接滤掉；再把不在账单里的清掉。
+                for name in &names {
+                    if models.iter().any(|model| {
+                        model
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| id.eq_ignore_ascii_case(name))
+                    }) {
+                        continue;
+                    }
+                    let base = super::models::static_item(name);
+                    let display = base
+                        .as_ref()
+                        .and_then(|model| model.get("name").and_then(Value::as_str))
+                        .filter(|_| name.chars().all(|ch| !ch.is_ascii_uppercase()))
+                        .unwrap_or(name.as_str())
+                        .to_string();
+                    let mut extra = base.unwrap_or_else(|| json!({ "supportsToolCall": true }));
+                    extra["id"] = json!(name.to_ascii_lowercase());
+                    extra["name"] = json!(display);
+                    for (matcher, config) in &global_rules {
+                        if matcher.is_match(name) {
+                            apply_spec(&mut extra, config);
+                        }
+                    }
+                    models.push(extra);
+                }
                 models.retain(|model| {
                     model
                         .get("id")
@@ -292,7 +320,10 @@ fn allowed_config_url(raw: &str) -> Option<String> {
 ///   · `modelConfigRules.modelRules[]` 是全局匹配规则（正则），命中的补规格；
 ///   · 通道在配置里**完全没出现**时报错（那意味着我们认错了通道名，
 ///     拿一份空清单覆盖旧目录会把用户的模型页清空）。
-fn configured(document: &Value, provider_ids: &[&str]) -> Result<Vec<Value>, GatewayError> {
+fn configured(
+    document: &Value,
+    provider_ids: &[&str],
+) -> Result<(Vec<Value>, Vec<(regex::Regex, Value)>), GatewayError> {
     let config = &document["config"];
     if !config.is_object() {
         return Err(GatewayError::with_status(502, "ZCode 模型配置缺少 config"));
@@ -346,7 +377,9 @@ fn configured(document: &Value, provider_ids: &[&str]) -> Result<Vec<Value>, Gat
     if global_rules.len() > MAX_GLOBAL_RULES {
         return Err(GatewayError::with_status(502, "ZCode 官方模型匹配规则过多"));
     }
-    let mut matchers: Vec<(regex::Regex, &Value)> = Vec::new();
+    // 全局规则的 `config` 取 owned：它要在账单收窄时再套到「目录没列、账单单列」的
+    // 模型上（见 `refresh`），不能借 `document` 的引用。
+    let mut matchers: Vec<(regex::Regex, Value)> = Vec::new();
     let mut pattern_bytes = 0usize;
     for rule in global_rules {
         let pattern = rule["modelMatch"]
@@ -366,10 +399,10 @@ fn configured(document: &Value, provider_ids: &[&str]) -> Result<Vec<Value>, Gat
             .dfa_size_limit(256 * 1024)
             .build()
             .map_err(|_| GatewayError::with_status(502, "ZCode 官方模型匹配规则无法安全解析"))?;
-        matchers.push((matcher, &rule["config"]));
+        matchers.push((matcher, rule["config"].clone()));
     }
 
-    Ok(ids
+    let models = ids
         .into_iter()
         .map(|name| {
             // 本地规格表里有这个模型就以它为底（保住有依据的规格与思考档位），
@@ -393,7 +426,8 @@ fn configured(document: &Value, provider_ids: &[&str]) -> Result<Vec<Value>, Gat
             }
             model
         })
-        .collect())
+        .collect();
+    Ok((models, matchers))
 }
 
 /// 一个数组字段（`required` = 不允许缺失/null）
@@ -613,7 +647,8 @@ mod vectors {
             &document,
             &["account:bigmodel-start-plan", "account:zai-start-plan"],
         )
-        .expect("套餐池的第二个候选在配置里");
+        .expect("套餐池的第二个候选在配置里")
+        .0;
         assert_eq!(1, models.len());
     }
 
@@ -641,7 +676,8 @@ mod vectors {
             }
         });
         let models = configured(&document, &["account:bigmodel-individual-coding-plan"])
-            .expect("配置形状正确");
+            .expect("配置形状正确")
+            .0;
         assert_eq!(1, models.len(), "被禁用的模型不出现");
         let model = &models[0];
         assert_eq!("glm-5.3", model["id"]);

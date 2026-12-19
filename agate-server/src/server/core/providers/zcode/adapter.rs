@@ -122,9 +122,9 @@ impl ProviderAdapter for ZcodeAdapter {
                 reason: "客户端请求体里已指定思考参数，绑定不覆盖",
             };
         }
-        if !super::reasoning::is_glm53(model) && !super::reasoning::is_glm52(model) {
+        if !super::reasoning::is_three_tier(model) && !super::reasoning::is_glm52(model) {
             return ReasoningPatch::Skip {
-                reason: "该模型没有已确认的 ZCode 思考档位（目前只有 GLM-5.2 / 5.3 家族）",
+                reason: "该模型没有已确认的 ZCode 思考档位（目前只有 GLM-5.2 / 5.3 / 5.4 家族）",
             };
         }
         // 表外等级（界面的「自定义输入」）不注入：上游收不收没有证据，

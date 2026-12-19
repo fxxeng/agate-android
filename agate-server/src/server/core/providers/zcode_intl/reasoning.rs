@@ -131,9 +131,10 @@ fn is_family(model: &str, needle: &str) -> bool {
     false
 }
 
-/// 本模型是否属于 GLM-5.3 家族（`glm-5.3` / `glm-5.3-flash`，大小写不敏感）。
-pub(super) fn is_glm53(model: &str) -> bool {
-    is_family(model, "glm-5.3")
+/// 本模型是否属于「三档家族」（GLM-5.3 / GLM-5.4，都是 `low` / `high` / `max`
+/// 三档，官方 0.1.8 起把 5.4 并进来，理由同 5.3：剂位表来自官方目录）。
+pub(super) fn is_three_tier(model: &str) -> bool {
+    is_family(model, "glm-5.4") || is_family(model, "glm-5.3")
 }
 
 /// 本模型是否属于 GLM-5.2 家族（`glm-5.2`，大小写不敏感）。
@@ -189,7 +190,7 @@ pub(super) fn normalize_glm52(effort: Option<&str>) -> Option<&'static str> {
 /// 三个消费方（适配器的 `reasoning_patch` / `outbound_reasoning` 与
 /// [`apply_to_chat`]）共用它，绑定注入与日志读取因此永远与发送口径一致。
 pub(super) fn target_effort(model: &str, effort: Option<&str>) -> Option<&'static str> {
-    if is_glm53(model) {
+    if is_three_tier(model) {
         normalize(effort).map(Level::as_str)
     } else if is_glm52(model) {
         normalize_glm52(effort)
@@ -241,8 +242,22 @@ pub(super) fn apply_to_anthropic(
     model: &str,
     effort: Option<&str>,
     client_max_tokens: Option<i64>,
+    thinking_disabled: bool,
 ) {
-    if !is_glm53(model) {
+    if !is_three_tier(model) {
+        return;
+    }
+    // 客户端显式 `thinking.type = disabled`：别替它把思考装回去（上游 0.1.8
+    // 逐字：把 payload 的 thinking 也写成 disabled，并删掉 output_config，
+    // 否则「客户端要关、我们却开了」会白烧预算）。
+    if thinking_disabled {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "thinking".to_string(),
+                serde_json::json!({ "type": "disabled" }),
+            );
+            object.remove("output_config");
+        }
         return;
     }
     let (level, budget) = resolve(effort, client_max_tokens);
@@ -293,7 +308,14 @@ pub(super) fn apply_to_anthropic(
 ///     5.2 可关、默认又是自适应（要不要想由模型自己判断），替它注一个默认档
 ///     等于替用户做决定 —— 没有实测依据的不做（模块头同一口径）。
 pub(super) fn apply_to_chat(body: &mut Value, model: &str) {
-    let is_53 = is_glm53(model);
+    // 客户端显式 `thinking.type = disabled` ⇒ 什么都不做（别把思考档位写回去）
+    if body["thinking"]["type"]
+        .as_str()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("disabled"))
+    {
+        return;
+    }
+    let is_53 = is_three_tier(model);
     if !is_53 && !is_glm52(model) {
         return;
     }

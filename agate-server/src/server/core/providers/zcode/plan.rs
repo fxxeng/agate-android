@@ -209,12 +209,18 @@ pub(super) fn build_request(
     // （issue #52 / #54 的根因）。取值从**发送体**读：客户端原始请求里的
     // `reasoning_effort`，或映射上绑的默认档（适配器的 `reasoning_patch`
     // 在更早一步注进同一个键）—— 两条来路在这里汇成一个旋钮。
+    // 客户端显式 `thinking.type = disabled` 时别替它开思考（见 apply_to_anthropic）
+    let thinking_disabled = body
+        .pointer("/thinking/type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("disabled"));
     super::reasoning::apply_to_anthropic(
         &mut payload,
         &model,
         body.get(super::reasoning::EFFORT_FIELD)
             .and_then(Value::as_str),
         client_max_tokens(body),
+        thinking_disabled,
     );
     let device_mid = text_of("deviceMid");
     // 官方装配是否启用（设置页「系统提示词 → 按提供商 → 网关自带提示词」，

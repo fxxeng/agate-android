@@ -56,6 +56,14 @@ struct Spec {
 ///
 /// 顺序 = 展示顺序：能力由强到弱、同代相邻，便于管理页阅读。
 const MODELS: &[Spec] = &[
+    // 2026-12 上游 0.1.8 新增：glm-5.4 的规格来自上游 `models.rs`（上下文 500K、
+    // 输出 128K、图片 + 视频、三档思考），其它未知能力仍交给 models.dev 补。
+    Spec {
+        id: "glm-5.4",
+        name: "GLM-5.4",
+        max_output: 128_000,
+        reasoning: Some(true),
+    },
     Spec {
         id: "glm-5.3",
         name: "GLM-5.3",
@@ -139,6 +147,12 @@ struct Extra {
     id: &'static str,
     /// 视频输入。`None` = 未声明（出口不出这个键，管理页显示「未声明」）
     video: Option<bool>,
+    /// 图片输入。`None` = 未声明
+    images: Option<bool>,
+    /// 上下文窗口（`maxInputTokens`）。`None` = 未声明
+    input_tokens: Option<i64>,
+    /// 最大输出（`maxOutputTokens`）。`None` = 未声明
+    output_tokens: Option<i64>,
     /// 可配的思考档位（出口为 `reasoningLevels`；空 = 未声明）
     levels: &'static [&'static str],
     /// 默认思考档位（出口为 `reasoningDefaultLevel`）
@@ -164,15 +178,31 @@ struct Extra {
 ///     集合是 `minimal` / `high` / `max`，与 `reasoning.rs` 的
 ///     `normalize_glm52` 一致。
 const CATALOG_EXTRAS: &[Extra] = &[
+    // glm-5.4：上游 0.1.8 逐字（图片 + 视频 + 500K/128K + 三档思考）
+    Extra {
+        id: "glm-5.4",
+        video: Some(true),
+        images: Some(true),
+        input_tokens: Some(500_000),
+        output_tokens: Some(128_000),
+        levels: &["low", "high", "max"],
+        default_level: "max",
+    },
     Extra {
         id: "glm-5.3",
         video: Some(false),
+        images: None,
+        input_tokens: None,
+        output_tokens: None,
         levels: &["low", "high", "max"],
         default_level: "max",
     },
     Extra {
         id: "glm-5.3-flash",
         video: Some(true),
+        images: None,
+        input_tokens: None,
+        output_tokens: None,
         levels: &["low", "high", "max"],
         default_level: "max",
     },
@@ -180,6 +210,9 @@ const CATALOG_EXTRAS: &[Extra] = &[
     Extra {
         id: "glm-5.2",
         video: None,
+        images: None,
+        input_tokens: None,
+        output_tokens: None,
         levels: &["minimal", "high", "max"],
         default_level: "max",
     },
@@ -213,6 +246,15 @@ fn append_catalog_extras(item: &mut Value, extra: &Extra) {
     };
     if let Some(video) = extra.video {
         object.insert("supportsVideo".to_string(), Value::Bool(video));
+    }
+    if let Some(images) = extra.images {
+        object.insert("supportsImages".to_string(), Value::Bool(images));
+    }
+    if let Some(tokens) = extra.input_tokens {
+        object.insert("maxInputTokens".to_string(), Value::from(tokens));
+    }
+    if let Some(tokens) = extra.output_tokens {
+        object.insert("maxOutputTokens".to_string(), Value::from(tokens));
     }
     if extra.levels.is_empty() {
         return;
