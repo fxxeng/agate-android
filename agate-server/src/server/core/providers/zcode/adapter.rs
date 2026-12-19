@@ -19,17 +19,18 @@
 //! 因此 `is_stateful()` 保持默认 false（一次发送由通用编排层完成），
 //! 与 CatPaw / Qoder / Accio 那三家「适配器自己发」的情形不同。
 //!
-//! ── 令牌来源与续期（**当前是已知缺口**）──────────────────────
-//! 本适配器只从账号会话里读 `auth.accessToken`（与 raccoon 的
-//! `build_chat_request` 同一取法），**没有**实现续期：
-//! `refresh_access_token` 会如实报错让用户重新登录。
+//! ── 令牌来源与续期（上游 0.1.8：PAT 自动续期）─────────────────
+//! 编码套餐账号的推理凭据是**短期项目访问令牌**（PAT，`access_tokens` 换取，
+//! 见 `super::coding_key` 的模块头）：账号里记着位置信息（机构 / 项目 / 密钥
+//! id / 过期时刻）与续期用的业务令牌。`ensure_access_token` 在临期（< 2 分钟）
+//! 时续换一枚并写回账号；`refresh_access_token`（401 后的强制刷新）走同一条
+//! 链路但不看临期窗口。
 //!
-//! 这不是偷懒而是划界：ZCode 的登录是**服务端中介的 CLI 轮询**
-//! （`/oauth/cli/init` + `/oauth/cli/poll/{flow_id}`，见参考实现
-//! `Acankao/zcode-api` 的 `src/auth/oauth.ts`），它要先有 `credentials.rs`
-//! 落盘 JWT 与设备标识、再有前端登录页，续期才有东西可续。在那两件完成之前，
-//! 这里返回一句可读的报错，比留一个「刷新了但没变」的假实现更诚实 ——
-//! 后者会让编排层的「401 后刷新重试一次」变成「用同一个坏 token 再打一次」。
+//! 非 PAT 账号（legacy 静态密钥，没走 `access_tokens` 的旧记录）没有续期手段：
+//! `ensure_access_token` 原样返回现令牌，`refresh_access_token` 如实报错让用户
+//! 重新登录 —— 返回同一个被拒的 token 会让「刷新后重试一次」退化成一次无意义
+//! 的重复请求（见 trait `refresh_access_token` 的说明）。
+//!
 //!
 //! ── 硬约束 ──────────────────────────────────────────────────
 //! release 是 `panic=abort`：本文件零 unwrap/expect/panic。
@@ -288,31 +289,39 @@ impl ProviderAdapter for ZcodeAdapter {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String, GatewayError>> + Send + 'a>,
     > {
-        Box::pin(async move { session_access_token(store, account_id) })
+        Box::pin(async move { super::coding_key::ensure_pat(store, account_id, false).await })
     }
 
-    /// 401 后的强制刷新：本家尚未实现续期，如实报错让用户重新登录。
+    /// 401 后的强制刷新：PAT 账号续换一枚（不看临期窗口）；legacy 静态密钥
+    /// 没有续期手段，`ensure_pat(force=true)` 如实报错让用户重新登录。
     ///
-    /// **不要**在这里回落到「再读一次会话」—— 那正是编排层已经做过的动作，
-    /// 返回同一个被拒的 token 会让「刷新后重试一次」退化成一次无意义的重复请求。
+    /// **不要**对 legacy 账号回落到「再读一次会话」—— 那正是编排层已经做过的
+    /// 动作，返回同一个被拒的 token 会让「刷新后重试一次」退化成一次无意义的
+    /// 重复请求。
     fn refresh_access_token<'a>(
         &'a self,
-        _store: &'a AccountStore,
-        _account_id: &'a str,
+        store: &'a AccountStore,
+        account_id: &'a str,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String, GatewayError>> + Send + 'a>,
     > {
-        Box::pin(async move {
-            Err(GatewayError::with_status(
-                401,
-                "ZCode 的登录态无法自动续期，请在「账号」页重新登录该账号",
-            ))
-        })
+        Box::pin(async move { super::coding_key::ensure_pat(store, account_id, true).await })
+    }
+
+    /// 本家能主动续期：PAT 账号临期时会用位置信息续换（legacy 静态密钥没有
+    /// 续期手段，`credentials_expiring` 对它恒 false，维护任务会跳过）。
+    fn supports_refresh(&self) -> bool {
+        true
+    }
+
+    /// 该账号的 PAT 是否临期 / 已过期 / 缺令牌（见 `super::coding_key::pat_expiring`）。
+    fn credentials_expiring(&self, store: &AccountStore, account_id: &str) -> bool {
+        super::coding_key::pat_expiring(store, account_id)
     }
 
     /// 拉取官方模型目录（`catalog::refresh`，对齐上游 3.6.2）。
     ///
-    /// `account_id` 为空时取本地区组内的当前账号（与 `session_access_token`
+    /// `account_id` 为空时取本地区组内的当前账号（与 `coding_key::ensure_pat`
     /// 同一口径：非空 = 用户点名的账号，取不到就报错而不是回落队首）。
     /// 拉取失败时**保留上一次成功拉取的缓存**（`catalog` 的模块头），因此这里把失败如实报给
     /// 用户（界面显示原因），而不是静默假装刷成功。
@@ -381,37 +390,6 @@ impl ProviderAdapter for ZcodeAdapter {
     {
         Box::pin(async move { super::balance::query_usage(store, account_id).await })
     }
-}
-
-/// 从账号会话里读访问令牌。
-///
-/// `account_id` 为空时取本地区组内的当前账号（与 raccoon 的
-/// `snapshot_for` 口径一致：非空 = 用户在界面上点名的那条账号，取不到就报错
-/// 而不是回落到队首 —— 那会把「点名的账号坏了」变成「静默用了别人的额度」）。
-fn session_access_token(store: &AccountStore, account_id: &str) -> Result<String, GatewayError> {
-    // 两个查询返回的是**两个不同的类型**（`CurrentEntry` / `SessionById`），
-    // 它们都带一个 `session` 字段 —— 这里只取那一个字段，避免为一个取值
-    // 动作引入第三种包装类型。
-    let session = if account_id.trim().is_empty() {
-        store
-            .current_entry_for_provider(site::PROVIDER_ID)
-            .map(|entry| entry.session)
-    } else {
-        store
-            .get_session_by_id(account_id)
-            .map(|entry| entry.session)
-    };
-    let session = session.ok_or_else(|| {
-        GatewayError::with_status(401, "没有可用的 ZCode 账号，请先在「账号」页添加")
-    })?;
-    session
-        .get("auth")
-        .and_then(|auth| auth.get("accessToken"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| GatewayError::with_status(401, "ZCode 账号缺少推理凭证，请重新登录"))
 }
 
 /// 推理请求上的「客户端身份头」（参考实现 `buildLlmIdentityHeaders` 的移植）。

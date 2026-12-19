@@ -44,6 +44,24 @@ pub struct ZcodeAccountInput<'a> {
     /// 访问令牌 / 套餐 JWT 的过期时刻（毫秒；解不出给 `None`，
     /// 由调用方用本家的 `credentials::expires_at_ms` 算）
     pub expires_at_ms: Option<f64>,
+    /// 续期用的业务令牌（国内 = OAuth 访问令牌；国际 = `z/login` 的 biz 令牌）。
+    /// 空 = 不写（保留既有值）
+    pub oauth_access_token: &'a str,
+    /// 项目访问令牌（PAT）位置信息（上游 0.1.8）；legacy 凭证为 `None`
+    pub pat: Option<ZcodePatInput>,
+}
+
+/// 项目访问令牌（PAT）的位置与过期时刻（登录换取结果里带过来）。
+#[derive(Clone)]
+pub struct ZcodePatInput {
+    /// 机构 id
+    pub org_id: String,
+    /// 项目 id
+    pub project_id: String,
+    /// 编码密钥 id（`apiKey`）
+    pub api_key_id: String,
+    /// 项目访问令牌过期时刻（毫秒）
+    pub expires_at_ms: i64,
 }
 
 /// 两家的账号 id 前缀（给没有 userId 的匿名账号用）。
@@ -164,6 +182,51 @@ impl AccountStore {
                 continue;
             }
             fields.insert(key.to_string(), Value::String(value.to_string()));
+        }
+        // ── 上游 0.1.8：续期用的业务令牌 + PAT 位置信息 ──────────────
+        //   · `oauthAccessToken` 空值不覆盖既有值（同上面三件套）；
+        //   · 走 PAT 时写 `codingKeyMode` 等五个字段；legacy 时**清掉**旧的
+        //     PAT 字段 —— 否则会话里还留着旧位置，自动续期会拿它去换错密钥。
+        if !credentials.oauth_access_token.trim().is_empty() {
+            fields.insert(
+                "oauthAccessToken".to_string(),
+                Value::String(credentials.oauth_access_token.trim().to_string()),
+            );
+        }
+        match credentials.pat.as_ref() {
+            Some(pat) => {
+                fields.insert(
+                    "codingKeyMode".to_string(),
+                    Value::String(zcode::coding_key::PAT_MODE.to_string()),
+                );
+                fields.insert(
+                    "codingKeyOrgId".to_string(),
+                    Value::String(pat.org_id.clone()),
+                );
+                fields.insert(
+                    "codingKeyProjectId".to_string(),
+                    Value::String(pat.project_id.clone()),
+                );
+                fields.insert(
+                    "codingKeyId".to_string(),
+                    Value::String(pat.api_key_id.clone()),
+                );
+                fields.insert(
+                    "codingPatExpiresAt".to_string(),
+                    Value::from(pat.expires_at_ms),
+                );
+            }
+            None => {
+                for key in [
+                    "codingKeyMode",
+                    "codingKeyOrgId",
+                    "codingKeyProjectId",
+                    "codingKeyId",
+                    "codingPatExpiresAt",
+                ] {
+                    fields.remove(key);
+                }
+            }
         }
 
         let priority = match existing.as_ref() {
@@ -382,6 +445,35 @@ impl AccountStore {
             );
         }
         Some(generated)
+    }
+
+    /// 写回一条新换到的项目访问令牌（PAT 自动续期用）。
+    ///
+    /// 比较-再写：只有记录里此刻的 `accessToken` 仍是续期前读到的那个才写，
+    /// 并发续期 / 重新登录落地了新凭证时不覆盖（返回 `false`，调用方手里的新
+    /// 令牌照常用于本次请求）。
+    ///
+    /// 与 `zcode_device_mid_or_create` 同一口径：**不**动 `updatedAt` —— 这是
+    /// 内部续期而不是用户改动。
+    pub fn update_zcode_pat_token(
+        &self,
+        account_id: &str,
+        expected_access_token: &str,
+        access_token: &str,
+        expires_at_ms: i64,
+    ) -> bool {
+        let guard = self.guard();
+        let Some(mut record) = self.record_by_id(&guard, account_id) else {
+            return false;
+        };
+        if record.access_token() != expected_access_token {
+            return false;
+        }
+        record.set("accessToken", Value::String(access_token.to_string()));
+        record.set("tokenTail", Value::String(token_tail_of(access_token)));
+        record.set("codingPatExpiresAt", Value::from(expires_at_ms));
+        self.with_conn(&guard, |conn| sql::update_in_place(conn, &record))
+            .is_ok()
     }
 
     /// 设置该账号走哪条上游通道（`coding-plan` / `start-plan`），返回变化描述。

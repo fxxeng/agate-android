@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::server::core::account_store::ZcodeAccountInput;
+use crate::server::core::account_store::{ZcodeAccountInput, ZcodePatInput};
 use crate::server::core::providers::{kind_id, zcode, zcode_intl, ProviderKind};
 use crate::server::errors::GatewayError;
 use crate::server::logging;
@@ -92,6 +92,8 @@ impl Flow {
                     account_id: credentials.account_id(),
                     display_name: credentials.display_name(),
                     expires_at_ms: zcode::credentials::expires_at_ms(&credentials),
+                    oauth_access_token: String::new(),
+                    pat: None,
                 })
             }),
             Self::Intl(flow) => flow.poll().await.map(|item| {
@@ -105,6 +107,8 @@ impl Flow {
                     account_id: credentials.account_id(),
                     display_name: credentials.display_name(),
                     expires_at_ms: zcode_intl::credentials::expires_at_ms(&credentials),
+                    oauth_access_token: String::new(),
+                    pat: None,
                 })
             }),
         }
@@ -122,6 +126,17 @@ struct Raw {
     account_id: String,
     display_name: String,
     expires_at_ms: Option<f64>,
+    /// 续期用的业务令牌（换取编码凭据时回填；国内 = OAuth 令牌、国际 = biz 令牌）
+    oauth_access_token: String,
+    /// PAT 位置信息（走 PAT 时回填；legacy 凭证为 None）
+    pat: Option<ZcodePatInput>,
+}
+
+/// 换取结果归一化（两家的 `ResolvedKey` / `PatLocation` 是不同类型）。
+struct Exchanged {
+    access_token: String,
+    oauth_access_token: String,
+    pat: Option<ZcodePatInput>,
 }
 
 impl LoginService {
@@ -231,12 +246,38 @@ impl LoginService {
                     // 两家的换取链不同（国际版多一步 `z/login`、且必须拿到
                     // secret），因此按 provider 分派到各自的 `coding_key`。
                     let exchanged = if raw.provider == zcode_intl::site::PROVIDER_ID {
-                        zcode_intl::coding_key::resolve(&raw.access_token).await
+                        zcode_intl::coding_key::resolve(&raw.access_token)
+                            .await
+                            .map(|key| Exchanged {
+                                access_token: key.access_token,
+                                oauth_access_token: key.oauth_access_token,
+                                pat: key.pat.map(|pat| ZcodePatInput {
+                                    org_id: pat.org_id,
+                                    project_id: pat.project_id,
+                                    api_key_id: pat.api_key_id,
+                                    expires_at_ms: pat.expires_at_ms,
+                                }),
+                            })
                     } else {
-                        zcode::coding_key::resolve(&raw.access_token).await
+                        zcode::coding_key::resolve(&raw.access_token)
+                            .await
+                            .map(|key| Exchanged {
+                                access_token: key.access_token,
+                                oauth_access_token: key.oauth_access_token,
+                                pat: key.pat.map(|pat| ZcodePatInput {
+                                    org_id: pat.org_id,
+                                    project_id: pat.project_id,
+                                    api_key_id: pat.api_key_id,
+                                    expires_at_ms: pat.expires_at_ms,
+                                }),
+                            })
                     };
                     match exchanged {
-                        Ok(key) => raw.access_token = key,
+                        Ok(key) => {
+                            raw.access_token = key.access_token;
+                            raw.oauth_access_token = key.oauth_access_token;
+                            raw.pat = key.pat;
+                        }
                         Err(error) => {
                             logging::log(
                                 "[Login]",
@@ -264,6 +305,8 @@ impl LoginService {
                         account_id: raw.account_id.clone(),
                         display_name: raw.display_name.clone(),
                         expires_at_ms: raw.expires_at_ms,
+                        oauth_access_token: &raw.oauth_access_token,
+                        pat: raw.pat.clone(),
                     };
                     match self.store.add_zcode_account(input, None, "web") {
                         Ok(account) => {

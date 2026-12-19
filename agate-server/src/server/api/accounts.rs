@@ -1065,6 +1065,9 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
                         account_id: credentials.account_id(),
                         display_name: credentials.display_name(),
                         expires_at_ms: zcode_intl::credentials::expires_at_ms(&credentials),
+                        // 粘贴 / 文件导入只落既有凭证字段（无 OAuth 令牌与 PAT 位置信息）
+                        oauth_access_token: "",
+                        pat: None,
                     },
                     import_name,
                     source,
@@ -1086,6 +1089,8 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
                         account_id: credentials.account_id(),
                         display_name: credentials.display_name(),
                         expires_at_ms: zcode::credentials::expires_at_ms(&credentials),
+                        oauth_access_token: "",
+                        pat: None,
                     },
                     import_name,
                     source,

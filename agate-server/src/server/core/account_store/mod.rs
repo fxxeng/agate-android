@@ -131,7 +131,7 @@ pub mod trae_accounts;
 pub mod workbuddy_import;
 pub mod zcode_accounts;
 /// 落 ZCode 账号的 provider 中立输入（两家共用这份存储层，见该模块头）。
-pub use zcode_accounts::ZcodeAccountInput;
+pub use zcode_accounts::{ZcodeAccountInput, ZcodePatInput};
 
 pub use store::{AccountStore, AccountStoreError};
 

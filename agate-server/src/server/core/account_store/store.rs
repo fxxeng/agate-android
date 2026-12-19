@@ -561,6 +561,32 @@ impl AccountStore {
                         object.insert(key.to_string(), Value::String(value));
                     }
                 }
+                // ── PAT 字段（上游 0.1.8 自动续期要）──────────────────
+                // 与上面三个键同一条件（只对 ZCode 系注入）；空值不写。
+                // `codingPatExpiresAt` 是数字，单独注入（`Value::String` 会读不出）。
+                for key in [
+                    "oauthAccessToken",
+                    "codingKeyMode",
+                    "codingKeyOrgId",
+                    "codingKeyProjectId",
+                    "codingKeyId",
+                ] {
+                    if let Some(value) = record
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        object.insert(key.to_string(), Value::String(value.to_string()));
+                    }
+                }
+                if let Some(expires) = record.get("codingPatExpiresAt").and_then(|value| {
+                    value
+                        .as_i64()
+                        .or_else(|| value.as_f64().map(|number| number as i64))
+                }) {
+                    object.insert("codingPatExpiresAt".to_string(), Value::from(expires));
+                }
             }
         }
         // ── Antigravity 的两个附加键（`antigravity::adapter` 用）──────
