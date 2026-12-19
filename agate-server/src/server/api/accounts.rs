@@ -979,7 +979,7 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
             kind @ (crate::server::core::providers::ProviderKind::Zcode
             | crate::server::core::providers::ProviderKind::ZcodeIntl),
         ) => {
-            use crate::server::core::account_store::ZcodeAccountInput;
+            use crate::server::core::account_store::{ZcodeAccountInput, ZcodePatInput};
             use crate::server::core::providers::{zcode, zcode_intl};
             let is_intl = kind == crate::server::core::providers::ProviderKind::ZcodeIntl;
             let edition_label = if is_intl {
@@ -1017,23 +1017,145 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
                     auth_file_name,
                 ));
             }
-            let text_field = |key: &str| {
-                payload
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_string()
+            // ── 原生凭据格式（对齐上游 0.1.8 `import_credentials::extract`）──
+            // 官方客户端导出的凭据 JSON 常把字段放在 `auth` / `secret` /
+            // `credentials` / `data` 里（有时还是 JSON 字符串）—— 只读顶层会把
+            // 一份合法凭据当成空。按同一结构把来源摊平，再按候选键取第一份非空值：
+            //   · `enc:v1` 密文**不当作有效令牌**（上游同口径；需先导出明文）；
+            //   · 凭据自带 `oauth:active_provider` 时校验地区（拿错版导入会落
+            //     错 provider 的账号，转发稳定 401，宁可当场报错让用户切卡片）。
+            let mut source_values: Vec<Value> = Vec::new();
+            for key in ["auth", "secret", "credentials", "data"] {
+                if let Some(item) = payload.get(key) {
+                    if item.is_object() {
+                        source_values.push(item.clone());
+                    } else if let Some(raw) = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                            if parsed.is_object() {
+                                source_values.push(parsed);
+                            }
+                        }
+                    }
+                }
+            }
+            source_values.push(payload.clone());
+            let mut saw_encrypted = false;
+            let mut first_text = |keys: &[&str]| -> String {
+                for source in &source_values {
+                    for key in keys {
+                        if let Some(raw) = source.get(*key).and_then(Value::as_str) {
+                            let mut value = raw.trim();
+                            if value.is_empty() {
+                                continue;
+                            }
+                            // `enc:v1` 密文不是有效令牌
+                            if value
+                                .get(..4)
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("enc:"))
+                            {
+                                saw_encrypted = true;
+                                continue;
+                            }
+                            // 去掉 `Bearer ` 前缀（上游 `clean_secret` 同口径）
+                            if value
+                                .get(..7)
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+                            {
+                                if let Some(rest) = value.get(7..) {
+                                    value = rest.trim();
+                                }
+                            }
+                            if !value.is_empty() {
+                                return value.to_string();
+                            }
+                        }
+                    }
+                }
+                String::new()
             };
-            let access_token = text_field("accessToken");
-            let jwt = text_field("jwt");
+            let active_provider = first_text(&["oauth:active_provider"]);
+            if !active_provider.is_empty() {
+                let matches_edition = if is_intl {
+                    active_provider == "zai"
+                } else {
+                    matches!(active_provider.as_str(), "bigmodel" | "zai_cn")
+                };
+                if !matches_edition {
+                    return management_error(
+                        400,
+                        if is_intl {
+                            "这份 ZCode 凭据属于国内版（BigModel），请切换到「ZCode 国内版」导入"
+                        } else {
+                            "这份 ZCode 凭据属于国际版（Z.AI），请切换到「ZCode 国际版」导入"
+                        },
+                    );
+                }
+            }
+            let access_token = first_text(&["accessToken", "access_token", "apiKey", "api_key"]);
+            let jwt = first_text(&[
+                "jwt",
+                "token",
+                "zcodejwttoken",
+                "zcodeJwtToken",
+                "zcode_jwt_token",
+            ]);
+            let user_id = first_text(&["userId", "user_id"]);
+            let imported_mid = first_text(&["deviceMid", "device_mid"]);
+            let oauth_access_token = first_text(&[
+                "oauthAccessToken",
+                "oauth_access_token",
+                "bizToken",
+                "biz_token",
+            ]);
+            let pat_mode = first_text(&["codingKeyMode"]);
+            let pat_org = first_text(&["codingKeyOrgId"]);
+            let pat_project = first_text(&["codingKeyProjectId"]);
+            let pat_key = first_text(&["codingKeyId"]);
+            let pat_expires_raw = first_text(&["codingPatExpiresAt"]);
             if access_token.is_empty() && jwt.is_empty() {
+                if saw_encrypted {
+                    return management_error(
+                        400,
+                        "这份 ZCode 凭据是加密存储（enc:v1），请先在官方客户端导出明文凭据或手动粘贴 accessToken / jwt",
+                    );
+                }
                 return management_error(
                     400,
                     "请至少填写 accessToken（用于转发）或 jwt（用于领取套餐）",
                 );
             }
-            let user_id = text_field("userId");
+            // PAT 位置信息（0.1.8 原生凭据里带）：模式对且三个 id 齐全才认。
+            // 过期时刻缺失时给 0（`pat_fields` 当作「未知」→ 首次取用时续换一枚）。
+            let pat = if pat_mode == "project-access-token"
+                && !pat_org.is_empty()
+                && !pat_project.is_empty()
+                && !pat_key.is_empty()
+            {
+                let expires_at_ms = pat_expires_raw
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .map(|raw| {
+                        if raw > 100_000_000_000 {
+                            raw
+                        } else {
+                            raw.saturating_mul(1000)
+                        }
+                    })
+                    .unwrap_or(0);
+                Some(ZcodePatInput {
+                    org_id: pat_org,
+                    project_id: pat_project,
+                    api_key_id: pat_key,
+                    expires_at_ms,
+                })
+            } else {
+                None
+            };
             // 来源标记：文件导入的账号与粘贴的等价（都能独立转发），只是文案上
             // 好区分「这份是从别处带过来的」。
             let source = if auth_file_content.is_some() {
@@ -1053,7 +1175,11 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
                     access_token,
                     jwt,
                     user_id,
-                    device_mid: zcode_intl::credentials::new_device_mid().unwrap_or_default(),
+                    device_mid: if imported_mid.is_empty() {
+                        zcode_intl::credentials::new_device_mid().unwrap_or_default()
+                    } else {
+                        imported_mid.clone()
+                    },
                 };
                 store.add_zcode_account(
                     ZcodeAccountInput {
@@ -1065,9 +1191,9 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
                         account_id: credentials.account_id(),
                         display_name: credentials.display_name(),
                         expires_at_ms: zcode_intl::credentials::expires_at_ms(&credentials),
-                        // 粘贴 / 文件导入只落既有凭证字段（无 OAuth 令牌与 PAT 位置信息）
-                        oauth_access_token: "",
-                        pat: None,
+                        // 0.1.8 原生凭据里带的业务令牌与 PAT 位置信息（没有则为空/None）
+                        oauth_access_token: &oauth_access_token,
+                        pat: pat.clone(),
                     },
                     import_name,
                     source,
@@ -1077,7 +1203,11 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
                     access_token,
                     jwt,
                     user_id,
-                    device_mid: zcode::credentials::new_device_mid().unwrap_or_default(),
+                    device_mid: if imported_mid.is_empty() {
+                        zcode::credentials::new_device_mid().unwrap_or_default()
+                    } else {
+                        imported_mid.clone()
+                    },
                 };
                 store.add_zcode_account(
                     ZcodeAccountInput {
@@ -1089,8 +1219,8 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
                         account_id: credentials.account_id(),
                         display_name: credentials.display_name(),
                         expires_at_ms: zcode::credentials::expires_at_ms(&credentials),
-                        oauth_access_token: "",
-                        pat: None,
+                        oauth_access_token: &oauth_access_token,
+                        pat: pat.clone(),
                     },
                     import_name,
                     source,

@@ -842,15 +842,53 @@ pub async fn claim(
 
 /// 从上游响应里取一句人话（参考实现 `unwrapError` 的同效处理）
 fn error_message(payload: &Value, status: u16) -> String {
-    for key in ["msg", "message"] {
-        if let Some(text) = payload.get(key).and_then(Value::as_str) {
-            let text = text.trim();
-            if !text.is_empty() {
-                return text.to_string();
+    // 上游 0.1.8 起把候选路径扩到 `/data/message`、`/error/message` 等（不同
+    // 接口 / 版本的错误信封不同），并做清洗：控制字符与连续空白折成单个空格、
+    // 截断 300 字（上游 `format_claim_error` 的实现）。
+    for candidate in [
+        payload.pointer("/data/message"),
+        payload.pointer("/data/msg"),
+        payload.get("msg"),
+        payload.get("message"),
+        payload.pointer("/error/message"),
+        payload.pointer("/error/msg"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(raw) = candidate.as_str() {
+            let cleaned = sanitize_message(raw);
+            if !cleaned.is_empty() {
+                return cleaned;
             }
         }
     }
     format!("HTTP {status}")
+}
+
+/// 文案清洗：控制字符与连续空白折成单个空格，截断 300 字（加省略号）。
+fn sanitize_message(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().count() > 300 {
+        let cut: String = trimmed.chars().take(300).collect();
+        let mut shortened = cut.trim_end().to_string();
+        shortened.push('…');
+        return shortened;
+    }
+    trimmed.to_string()
 }
 
 /// 上游 `plans[]` 里的一条 → [`ClaimablePlan`]（缺 `plan_id` 的条目丢弃）
@@ -1098,5 +1136,34 @@ mod discovery_vectors {
         );
         let order: Vec<&str> = target.iter().map(|p| p.plan_id.as_str()).collect();
         assert_eq!(vec!["high", "mid", "low"], order);
+    }
+}
+
+#[cfg(test)]
+mod error_message_vectors {
+    //! 上游 0.1.8 的错误文案清洗/多路径取值判据。
+
+    use super::{error_message, sanitize_message};
+    use serde_json::json;
+
+    #[test]
+    fn reads_nested_error_envelopes_and_sanitizes() {
+        assert_eq!("boom", error_message(&json!({ "msg": "  boom  " }), 400));
+        assert_eq!(
+            "bad",
+            error_message(&json!({ "error": { "message": "bad" } }), 400)
+        );
+        assert_eq!(
+            "nested",
+            error_message(&json!({ "data": { "message": "nested" } }), 502)
+        );
+        assert_eq!("HTTP 500", error_message(&json!({}), 500));
+        // 控制字符 / 连续空白折成单空格
+        assert_eq!("a b c", sanitize_message(" a\n\tb \r  c "));
+        // 300 字截断 + 省略号
+        let long = "字".repeat(305);
+        let cut = sanitize_message(&long);
+        assert_eq!(301, cut.chars().count());
+        assert!(cut.ends_with('…'));
     }
 }
